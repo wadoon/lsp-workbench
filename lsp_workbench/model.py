@@ -396,14 +396,22 @@ def _text_edit_previews(edit: Any, uri: Any, ctx: NormalizeContext) -> list[dict
     ]
 
 
-def normalize_edit(edit: dict[str, Any], ctx: NormalizeContext) -> list[dict[str, Any]]:
-    """Normalize a TextEdit, list of TextEdits, or WorkspaceEdit into previews."""
+def normalize_edit(
+    edit: dict[str, Any],
+    ctx: NormalizeContext,
+    default_uri: str | None = None,
+) -> list[dict[str, Any]]:
+    """Normalize a TextEdit, list of TextEdits, or WorkspaceEdit into previews.
+
+    ``default_uri`` supplies the target document for bare ``TextEdit`` results
+    (formatting/rangeFormatting) that carry no URI themselves.
+    """
     if edit is None:
         return []
     if isinstance(edit, (list, tuple)):
         previews: list[dict[str, Any]] = []
         for item in edit:
-            previews.extend(normalize_edit(item, ctx))
+            previews.extend(normalize_edit(item, ctx, default_uri))
         return previews
     if not isinstance(edit, dict):
         return []
@@ -427,6 +435,8 @@ def normalize_edit(edit: dict[str, Any], ctx: NormalizeContext) -> list[dict[str
                     if not isinstance(uri, str):
                         raw_uri = change.get("uri")
                         uri = raw_uri if isinstance(raw_uri, str) else None
+                    if uri is None:
+                        uri = default_uri
                     for text_edit in edits:
                         previews.extend(_text_edit_previews(text_edit, uri, ctx))
                 # Resource operations (create/rename/delete) are skipped safely:
@@ -437,20 +447,31 @@ def normalize_edit(edit: dict[str, Any], ctx: NormalizeContext) -> list[dict[str
     ):
         document = edit["textDocument"]
         uri = document.get("uri")
+        if not isinstance(uri, str):
+            uri = default_uri
         previews = []
         for text_edit in edit["edits"]:
-            previews.extend(
-                _text_edit_previews(text_edit, uri if isinstance(uri, str) else None, ctx)
-            )
+            previews.extend(_text_edit_previews(text_edit, uri, ctx))
         return previews
     if "range" in edit or "newText" in edit or "snippet" in edit:
-        return _text_edit_previews(edit, _edit_uri(edit), ctx)
+        uri = _edit_uri(edit)
+        if uri is None:
+            uri = default_uri
+        return _text_edit_previews(edit, uri, ctx)
     return []
 
 
-def normalize_edits(method: str, result: Any, ctx: NormalizeContext) -> dict[str, Any]:
+def normalize_edits(
+    method: str,
+    result: Any,
+    ctx: NormalizeContext,
+    document_uri: str | None = None,
+) -> dict[str, Any]:
     """Normalize formatting or rename edit results into preview dicts."""
-    return {"kind": "edits", "edits": normalize_edit(result, ctx)}
+    return {
+        "kind": "edits",
+        "edits": normalize_edit(result, ctx, default_uri=document_uri),
+    }
 
 
 # -- hover and locations -------------------------------------------------
@@ -1342,6 +1363,8 @@ def normalize_result(
     result: Any,
     ctx: NormalizeContext,
     legend: dict[str, Any] | None = None,
+    *,
+    document_uri: str | None = None,
 ) -> Any:
     """Dispatch normalization for one LSP method result."""
     if method == "textDocument/hover":
@@ -1359,7 +1382,7 @@ def normalize_result(
     if method == "textDocument/codeAction":
         return normalize_code_actions(result, ctx)
     if method in _EDIT_METHODS:
-        return normalize_edits(method, result, ctx)
+        return normalize_edits(method, result, ctx, document_uri=document_uri)
     if method == "textDocument/documentSymbol":
         return normalize_document_symbols(result, ctx)
     if method == "textDocument/diagnostic":

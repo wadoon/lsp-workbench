@@ -543,6 +543,45 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(rf["edits"][0]["new_text"], "fmt")
         self.assertEqual(normalize_edits("textDocument/rename", None, self.ctx), {"kind": "edits", "edits": []})
 
+    def test_formatting_and_range_formatting_use_document_uri(self):
+        uri = (self.root / "A.java").as_uri()
+        fmt = normalize_result("textDocument/formatting", [
+            {"range": self.loc(0)["range"], "newText": "X"}
+        ], self.ctx, document_uri=uri)
+        edit = fmt["edits"][0]
+        self.assertEqual(edit["new_text"], "X")
+        self.assertEqual(edit["workspace_path"], "A.java")
+        self.assertEqual(edit["old_text"], "line0")
+        self.assertEqual(edit["path"], str(self.root / "A.java"))
+        self.assertEqual(edit["kind"], "replace")
+
+        rf = normalize_result("textDocument/rangeFormatting", [
+            {"range": self.loc(2)["range"], "newText": "Y"}
+        ], self.ctx, document_uri=uri)
+        edit = rf["edits"][0]
+        self.assertEqual(edit["new_text"], "Y")
+        self.assertEqual(edit["workspace_path"], "A.java")
+        self.assertEqual(edit["old_text"], "line2")
+
+        # Without document_uri, bare TextEdits keep the previous behavior.
+        bare = normalize_result("textDocument/formatting", [
+            {"range": self.loc(0)["range"], "newText": "X"}
+        ], self.ctx)
+        self.assertIsNone(bare["edits"][0]["workspace_path"])
+        self.assertIsNone(bare["edits"][0]["old_text"])
+
+        # Explicit edit URIs still win over the fallback document_uri.
+        sf = self.root / "Other.java"
+        sf.write_text("other\n")
+        single = normalize_edit(
+            {"range": {"start": {"line": 0, "character": 0},
+                       "end": {"line": 0, "character": 5}}, "newText": "Z"},
+            self.ctx,
+            default_uri=sf.as_uri(),
+        )
+        self.assertEqual(single[0]["workspace_path"], "Other.java")
+        self.assertEqual(single[0]["old_text"], "other")
+
 
 if __name__ == "__main__":
     unittest.main()
