@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from lsp_workbench.plan import METHODS
 from lsp_workbench.sweep import SweepConfig, run_sweep
@@ -286,6 +288,61 @@ class SweepTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(rep["summary"]["error"], 0)
         self.assertEqual(read_request_methods(log).count("textDocument/hover"), 1)
 
+    async def test_server_dead_before_file_starts_skips_open(self) -> None:
+        log = self.tmpdir / "dead-open.jsonl"
+        sess = await self._start(
+            capabilities={"hoverProvider": True},
+            crash_on="textDocument/hover",
+            request_log=log,
+        )
+        outcome = await sess.request(
+            "textDocument/hover",
+            {
+                "textDocument": {"uri": self.demo.as_uri()},
+                "position": {"line": 0, "character": 0},
+            },
+        )
+        self.assertEqual(
+            outcome.error,
+            {"code": None, "message": "server exited unexpectedly"},
+        )
+        for _ in range(40):
+            if not sess.alive:
+                break
+            await asyncio.sleep(0.05)
+        self.assertFalse(sess.alive)
+        self.assertNotIn("textDocument/didOpen", read_request_methods(log))
+        open_mock = mock.AsyncMock()
+        with mock.patch.object(sess, "open_file", open_mock):
+            out = await run_sweep(
+                sess,
+                [(self.demo, "java"), (self.diagnostics_file, "java")],
+                self.root,
+                SweepConfig(),
+            )
+        open_mock.assert_not_awaited()
+        self.assertTrue(out.server_failed)
+        self.assertEqual(len(out.files), 1)
+        rep = out.files[0]
+        position_probes = [
+            probe for probe in rep["probes"] if probe["kind"] == "position"
+        ]
+        self.assertTrue(position_probes)
+        for probe in position_probes:
+            self.assertEqual(
+                probe["results"]["textDocument/hover"],
+                {
+                    "status": "error",
+                    "result": None,
+                    "error": {
+                        "code": None,
+                        "message": "server exited unexpectedly",
+                    },
+                },
+            )
+        self.assertTrue(any("server exited" in e for e in rep["errors"]))
+        self.assertNotIn("textDocument/didOpen", read_request_methods(log))
+
     async def test_concurrency_output_identical(self) -> None:
         overrides: dict[str, Any] = {
             "capabilities": {
@@ -352,6 +409,21 @@ class SweepTest(unittest.IsolatedAsyncioTestCase):
                     {
                         "range": _range(0, 0, 0, 5),
                         "message": f"diagnostic at {root_text}/Demo.java",
+                        "source": f"source {root_text}/Demo.java",
+                        "code": f"{root_text}/E1",
+                        "codeDescription": {
+                            "href": f"{root_text}/Demo.java",
+                        },
+                        "relatedInformation": [
+                            {
+                                "location": {
+                                    "uri": self.demo.as_uri(),
+                                    "range": _range(0, 0, 0, 4),
+                                },
+                                "message": f"related at {root_text}/Demo.java",
+                            }
+                        ],
+                        "data": {"where": f"{root_text}/Demo.java"},
                     }
                 ]
             },
@@ -373,9 +445,22 @@ class SweepTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(references["status"], "error")
         self.assertIn("Demo.java", references["error"]["message"])
         self.assertNotIn(root_text, references["error"]["message"])
+        diagnostic = rep["diagnostics"][0]
+        self.assertEqual(diagnostic["message"], "diagnostic at Demo.java")
+        self.assertEqual(diagnostic["source"], "source Demo.java")
+        self.assertEqual(diagnostic["code"], "E1")
         self.assertEqual(
-            rep["diagnostics"][0]["message"], "diagnostic at Demo.java"
+            diagnostic["codeDescription"], {"href": "Demo.java"}
         )
+        self.assertEqual(
+            diagnostic["relatedInformation"][0]["message"],
+            "related at Demo.java",
+        )
+        self.assertEqual(
+            diagnostic["relatedInformation"][0]["location"]["uri"],
+            "Demo.java",
+        )
+        self.assertEqual(diagnostic["data"], {"where": "Demo.java"})
         self.assertEqual(rep["server_log"][0]["message"], "logged at Demo.java")
         self.assertEqual(rep["uri"], "Demo.java")
         self.assertNotIn(root_text, rep["uri"])

@@ -272,7 +272,11 @@ async def _sweep_file(
         return content
 
     try:
-        text = read_source(abs_path)
+        try:
+            text = read_source(abs_path)
+        except Exception as exc:
+            state.record_error(f"failed to read {relative_path}: {exc}")
+            text = ""
         index = LineIndex.from_text(text)
         index_cache[abs_path] = index
         ctx = NormalizeContext(
@@ -287,7 +291,14 @@ async def _sweep_file(
         end_position = index.offset_to_position(len(text))
         whole_range = (0, 0, end_position.line, end_position.character)
 
-        await session.open_file(abs_path, language_id, text=text)
+        if state.failed or not session.alive:
+            state.note_failure()
+        else:
+            try:
+                await session.open_file(abs_path, language_id, text=text)
+            except Exception as exc:
+                state.record_error(f"failed to open {relative_path}: {exc}")
+                state.note_failure()
 
         if state.failed or not session.alive:
             state.note_failure()
@@ -300,7 +311,12 @@ async def _sweep_file(
                 raw_diagnostics = session.diagnostics_snapshot(abs_path)
             if not session.alive and not state.failed:
                 state.note_failure()
-        diagnostics = normalize_diagnostics(raw_diagnostics, ctx)
+        try:
+            diagnostics = normalize_diagnostics(raw_diagnostics, ctx)
+        except Exception as exc:
+            state.record_error(f"failed to normalize diagnostics: {exc}")
+            diagnostics = []
+        diagnostics = _scrub_normalized_result(scrubber, diagnostics)
         diagnostic_ranges = [
             (
                 diagnostic["range"]["start"]["line"],
