@@ -89,7 +89,8 @@
   function probesAt(line, character) {
     var probes = probeList();
     var positionMatches = [];
-    var rangeMatches = [];
+    var rangeStartMatches = [];
+    var rangeContainingMatches = [];
     for (var i = 0; i < probes.length; i += 1) {
       var probe = probes[i];
       if (!probe) {
@@ -97,11 +98,28 @@
       }
       if (probe.kind === "position" && samePair(probe.position, line, character)) {
         positionMatches.push(probe);
-      } else if (probe.kind === "range" && Array.isArray(probe.range) && Number(probe.range[0]) === line && Number(probe.range[1]) === character) {
-        rangeMatches.push(probe);
+      } else if (probe.kind === "range" && Array.isArray(probe.range) && probe.range.length >= 4) {
+        var sl = Number(probe.range[0]) || 0;
+        var sc = Number(probe.range[1]) || 0;
+        var el = probe.range[2] === null || probe.range[2] === undefined ? sl : Number(probe.range[2]);
+        var ec = probe.range[3] === null || probe.range[3] === undefined ? sc : Number(probe.range[3]);
+        if (isNaN(el)) {
+          el = sl;
+        }
+        if (isNaN(ec)) {
+          ec = sc;
+        }
+        if (sl === line && sc === character) {
+          rangeStartMatches.push(probe);
+        } else if (
+          (sl < line || (sl === line && sc <= character)) &&
+          (line < el || (line === el && character <= ec))
+        ) {
+          rangeContainingMatches.push(probe);
+        }
       }
     }
-    return positionMatches.concat(rangeMatches);
+    return positionMatches.concat(rangeStartMatches, rangeContainingMatches);
   }
 
   function sortedMethods(results) {
@@ -471,7 +489,7 @@
     header.textContent = "Selection line " + state.line + ", character " + state.character;
     fragment.appendChild(header);
     var probes = probesAt(state.line, state.character);
-    var foundAction = state.action !== null ? findAction(probes.length ? probes : probeList(), state.action) : null;
+    var foundAction = state.action !== null ? findAction(probes, state.action) : null;
     if (foundAction) {
       fragment.appendChild(actionDetailView(foundAction));
     }

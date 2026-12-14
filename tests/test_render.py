@@ -426,6 +426,60 @@ def sample_report() -> dict[str, Any]:
     }
 
 
+def _details_markup(html: str) -> str:
+    marker = '<div id="details-content">'
+    if marker not in html:
+        raise AssertionError("details container missing")
+    after = html.split(marker, 1)[1]
+    return after.split('<script id="lsp-data"', 1)[0]
+
+
+def sample_report_with_crlf() -> dict[str, Any]:
+    report = copy.deepcopy(sample_report())
+    report["text"] = "a = foo\r\nb = bar\r\n"
+    report["atoms"] = [
+        _atom(0, "foo", 4, 7, 0, 4, 0, 7),
+        _atom(1, "bar", 13, 16, 1, 4, 1, 7),
+    ]
+    report["semantic_tokens"] = [
+        {
+            "line": 1,
+            "character": 4,
+            "length": 3,
+            "type": 0,
+            "modifiers": 0,
+            "type_name": "keyword",
+            "modifier_names": [],
+        }
+    ]
+    report["diagnostics"] = []
+    report["document_results"] = {}
+    report["resolve_results"] = []
+    report["workspace_results"] = []
+    report["probes"] = [
+        {
+            "probe_id": "p:000000",
+            "kind": "position",
+            "atom_index": 1,
+            "position": [1, 4],
+            "range": None,
+            "results": {
+                "textDocument/hover": _outcome(
+                    {
+                        "kind": "hover",
+                        "markdown": "crlf hover",
+                        "plaintext": None,
+                        "range": None,
+                    }
+                )
+            },
+        }
+    ]
+    report["total_atoms"] = 2
+    report["probes_issued"] = 2
+    return report
+
+
 def sample_report_with_emoji() -> dict[str, Any]:
     report = copy.deepcopy(sample_report())
     report["text"] = "a = 😀foo\n"
@@ -512,6 +566,7 @@ class RenderTest(unittest.TestCase):
         )
         self.assertIn('data-state="selection"', html)
         self.assertIn("hover docs", html)
+        self.assertIn("hover docs", _details_markup(html))
         state = html.split('<script id="lsp-state" type="application/json">', 1)[1].split(
             "</script>", 1
         )[0]
@@ -519,8 +574,10 @@ class RenderTest(unittest.TestCase):
         all_html = render_report(sample_report(), state={"mode": "all"})
         self.assertIn('data-state="all"', all_html)
         self.assertIn("p:000001", all_html)
+        all_details = _details_markup(all_html)
+        self.assertIn("p:000001", all_details)
         for status in ("error", "timeout", "not_advertised"):
-            self.assertIn(status, all_html)
+            self.assertIn(status, all_details)
 
     def test_escaping_and_json_embed(self) -> None:
         html = render_report(sample_report())
@@ -569,7 +626,41 @@ class RenderTest(unittest.TestCase):
         self.assertIn("old", html)
         self.assertIn("new", html)
         self.assertIn("data-action-index=\"0\"", html)
+        details = _details_markup(html)
+        self.assertIn("Add name", details)
+        self.assertIn("old", details)
+        self.assertIn("new", details)
         self.assertEqual(html, render_report(sample_report(), state=state))
+
+    def test_unrelated_action_not_shown_for_other_location(self) -> None:
+        html = render_report(
+            sample_report(),
+            state={
+                "mode": "selection",
+                "line": 0,
+                "character": 6,
+                "method": None,
+                "action": 0,
+            },
+        )
+        details = _details_markup(html)
+        self.assertNotIn("Selected code action", details)
+        self.assertIn("No code action 0 at this selection.", details)
+
+    def test_selection_range_containment(self) -> None:
+        html = render_report(
+            sample_report(),
+            state={
+                "mode": "selection",
+                "line": 1,
+                "character": 8,
+                "method": None,
+                "action": None,
+            },
+        )
+        details = _details_markup(html)
+        self.assertIn("r:000000", details)
+        self.assertIn("Add name", details)
 
     def test_assets_inline_no_external(self) -> None:
         html = render_report(sample_report())
@@ -607,6 +698,88 @@ class RenderTest(unittest.TestCase):
         )
         self.assertIn('data-truncated="true"', truncated)
         self.assertIn("truncation-warning", truncated)
+
+    def test_crlf_source_lines_omit_cr_and_align_tokens(self) -> None:
+        report = sample_report_with_crlf()
+        html = render_report(report)
+        self.assertNotIn("\r", html)
+        line0 = re.search(r'<div class="line" data-line="0">(.*?)</div>', html, re.DOTALL)
+        line1 = re.search(r'<div class="line" data-line="1">(.*?)</div>', html, re.DOTALL)
+        self.assertIsNotNone(line0)
+        self.assertIsNotNone(line1)
+        assert line0 is not None and line1 is not None
+        self.assertEqual(re.sub(r"<[^>]+>", "", line0.group(1)), "a = foo")
+        self.assertEqual(re.sub(r"<[^>]+>", "", line1.group(1)), "b = bar")
+        self.assertRegex(
+            html,
+            r'<span class="tok st-keyword" data-pos="1:4"[^>]*>bar</span>',
+        )
+
+    def test_malformed_fields_and_document_statuses(self) -> None:
+        report = copy.deepcopy(sample_report())
+        report["document_results"]["textDocument/codeLens"] = {
+            "status": "error",
+            "result": None,
+            "error": {"code": -32603, "message": "lens boom"},
+        }
+        report["document_results"]["textDocument/inlayHint"] = {
+            "status": "timeout",
+            "result": None,
+            "error": None,
+        }
+        report["document_results"]["textDocument/documentLink"] = {
+            "status": "ok",
+            "result": {
+                "kind": "document_links",
+                "links": [
+                    {
+                        "range": {
+                            "start_line": 0,
+                            "start_character": 0,
+                            "end_line": 0,
+                            "end_character": 1,
+                        },
+                        "workspace_path": ["not", "a", "string"],
+                        "path": {"bad": True},
+                        "target": 123,
+                        "tooltip": None,
+                        "in_workspace": False,
+                        "data": None,
+                    }
+                ],
+            },
+            "error": None,
+        }
+        report["document_results"]["textDocument/documentColor"] = {
+            "status": "ok",
+            "result": {
+                "kind": "document_colors",
+                "colors": [
+                    {
+                        **_flat(0, 0, 0, 1),
+                        "red": "1e10000",
+                        "green": "nan",
+                        "blue": "bad",
+                        "alpha": "1e10000",
+                    }
+                ],
+            },
+            "error": None,
+        }
+        report["probes"][1]["results"]["textDocument/definition"]["result"][
+            "locations"
+        ][0].update(
+            {
+                "workspace_path": ["not", "a", "string"],
+                "path": {"bad": True},
+                "uri": 99,
+            }
+        )
+        html = render_report(report)
+        self.assertIn("status: error", html)
+        self.assertIn("status: timeout", html)
+        self.assertIn("lens boom", html)
+        self.assertIn("(link)", html)
 
     def test_bundle_title_escaped(self) -> None:
         html = render_report(sample_report(), bundle_title="<Unsafe & Title>")

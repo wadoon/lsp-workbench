@@ -60,7 +60,7 @@ def _int_or_none(value: Any) -> int | None:
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -75,6 +75,11 @@ def _dict(value: Any) -> dict[str, Any]:
 
 def _list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
+
+
+def _sorted_string_keys(value: Any) -> list[str]:
+    mapping = _dict(value)
+    return sorted(key for key in mapping if isinstance(key, str))
 
 
 def _str_or_empty(value: Any) -> str:
@@ -127,17 +132,15 @@ def _index_to_utf16_col(line: str, index: int) -> int:
     return sum(_utf16_width(char) for char in line[:index])
 
 
-def _flat_range_get(value: Any, key: str) -> int | None:
-    return _int_or_none(_dict(value).get(key))
-
-
 def _report_href(
-    target_source: str | None,
+    target_source: Any,
     line: int,
     rendered_reports: Mapping[str, str] | None,
     output_relative: str | None,
 ) -> str | None:
-    if not target_source or not rendered_reports:
+    if not isinstance(target_source, str) or not target_source:
+        return None
+    if not rendered_reports:
         return None
     target = rendered_reports.get(target_source)
     if not isinstance(target, str) or not target:
@@ -392,7 +395,7 @@ def _build_source_html(
         pos = _utf16_col_to_index(line, max(0, probe_char))
         actual_col = _index_to_utf16_col(line, pos)
         results = _dict(probe.get("results"))
-        for method in sorted(results):
+        for method in _sorted_string_keys(results):
             outcome = results.get(method)
             if not isinstance(outcome, dict) or outcome.get("status") != "ok":
                 continue
@@ -760,8 +763,17 @@ def _render_symbol_items(
             character = _int_or_none(range_obj.get("start_character"))
         line = 0 if line is None else line
         character = 0 if character is None else character
+        symbol_workspace_path = symbol.get("workspace_path")
+        symbol_path = symbol.get("path")
+        symbol_target = (
+            symbol_workspace_path
+            if isinstance(symbol_workspace_path, str) and symbol_workspace_path
+            else symbol_path
+            if isinstance(symbol_path, str) and symbol_path
+            else None
+        )
         href = _report_href(
-            symbol.get("workspace_path") or symbol.get("path"),
+            symbol_target,
             line,
             rendered_reports,
             output_relative,
@@ -942,7 +954,9 @@ def _render_workspace_symbols(
         location = symbol.get("location")
         if isinstance(location, dict):
             parts.append(_render_location(location, rendered_reports, output_relative))
-        elif symbol.get("workspace_path") or symbol.get("path"):
+        elif isinstance(symbol.get("workspace_path"), str) or isinstance(
+            symbol.get("path"), str
+        ):
             parts.append(_render_location(symbol, rendered_reports, output_relative))
         parts.append("</li>")
     parts.append("</ul>")
@@ -1005,8 +1019,15 @@ def _render_document_links(
             if isinstance(target, str) and target
             else "(link)"
         )
+        link_target = (
+            workspace_path
+            if isinstance(workspace_path, str) and workspace_path
+            else raw_path
+            if isinstance(raw_path, str) and raw_path
+            else None
+        )
         href = _report_href(
-            workspace_path if isinstance(workspace_path, str) and workspace_path else raw_path,
+            link_target,
             line,
             rendered_reports,
             output_relative,
@@ -1048,14 +1069,20 @@ def _render_colors(result: dict[str, Any]) -> str:
 
         def channel(value: Any) -> int:
             try:
-                return max(0, min(255, int(round(float(value) * 255))))
-            except (TypeError, ValueError):
+                number = float(value)
+                if number != number or number in (float("inf"), float("-inf")):
+                    return 0
+                return max(0, min(255, int(round(number * 255))))
+            except (TypeError, ValueError, OverflowError):
                 return 0
 
         def alpha_value(value: Any) -> float:
             try:
-                return max(0.0, min(1.0, float(value)))
-            except (TypeError, ValueError):
+                number = float(value)
+                if number != number or number in (float("inf"), float("-inf")):
+                    return 1.0
+                return max(0.0, min(1.0, number))
+            except (TypeError, ValueError, OverflowError):
                 return 1.0
 
         rgba = (
@@ -1286,20 +1313,20 @@ def _render_result(
         )
     if kind == "highlights":
         return _render_highlights(result)
-    if kind == "code_actions" or kind == "codeActions":
+    if kind == "code_actions":
         return _render_actions(
             result.get("actions"), rendered_reports, output_relative
         )
-    if kind == "completion" or kind == "completions":
+    if kind == "completion":
         return _render_completion(result)
-    if kind == "signature_help" or kind == "signatureHelp":
+    if kind == "signature_help":
         return _render_signature_help(result)
     if kind == "edits":
         previews = result.get("edits")
         if not _list(previews):
             return '<p class="muted">No edits.</p>'
         return _render_edit_previews(previews, rendered_reports, output_relative)
-    if kind == "prepare_rename" or kind == "prepareRename":
+    if kind == "prepare_rename":
         parts = ['<div class="prepare-rename">']
         if result.get("available"):
             parts.append("<p>Available</p>")
@@ -1325,7 +1352,7 @@ def _render_result(
             )
         parts.append("</div>")
         return "".join(parts)
-    if kind == "linked_editing" or kind == "linkedEditing":
+    if kind == "linked_editing":
         parts = ['<div class="linked-editing">']
         if result.get("word_pattern"):
             parts.append(
@@ -1352,25 +1379,25 @@ def _render_result(
             parts.append("</ul>")
         parts.append("</div>")
         return "".join(parts)
-    if kind in {"document_symbols", "documentSymbols"}:
+    if kind == "document_symbols":
         return _render_document_symbols(result)
-    if kind in {"workspace_symbols", "workspaceSymbols"}:
+    if kind == "workspace_symbols":
         return _render_workspace_symbols(result, rendered_reports, output_relative)
-    if kind in {"semantic_tokens", "semanticTokens"}:
+    if kind == "semantic_tokens":
         return _render_semantic_tokens(result)
     if kind == "diagnostics":
         return _render_diagnostics_list(result.get("diagnostics"))
-    if kind in {"folding_ranges", "foldingRanges"}:
+    if kind == "folding_ranges":
         return _render_folding_ranges(result)
-    if kind in {"code_lenses", "codeLenses"}:
+    if kind == "code_lenses":
         return _render_code_lenses(result)
-    if kind in {"inlay_hints", "inlayHints"}:
+    if kind == "inlay_hints":
         return _render_inlay_hints(result)
-    if kind in {"document_links", "documentLinks"}:
+    if kind == "document_links":
         return _render_document_links(result, rendered_reports, output_relative)
-    if kind in {"document_colors", "documentColors"}:
+    if kind == "document_colors":
         return _render_colors(result)
-    if kind in {"selection_ranges", "selectionRanges"}:
+    if kind == "selection_ranges":
         return _render_selection_ranges(result)
     if kind in {"code_lens", "inlay_hint", "document_link"}:
         return _render_resolve_item(kind, result)
@@ -1466,7 +1493,7 @@ def _render_probe_section(
         target_parts.append(f"atom `{atom_text}`")
     target_text = "; ".join(target_parts) if target_parts else kind
     results = _dict(probe.get("results"))
-    methods = sorted(results)
+    methods = _sorted_string_keys(results)
     if method_filter is not None:
         methods = [method for method in methods if method == method_filter]
     parts = [
@@ -1556,7 +1583,7 @@ def _find_action(
 ) -> tuple[dict[str, Any], str, dict[str, Any], dict[str, Any], int] | None:
     for probe in probes:
         results = _dict(probe.get("results"))
-        for method in sorted(results):
+        for method in _sorted_string_keys(results):
             outcome = results.get(method)
             if not isinstance(outcome, dict) or outcome.get("status") != "ok":
                 continue
@@ -1645,11 +1672,6 @@ def _render_selection_details(
         )
     if action is not None:
         found = _find_action(probes, action)
-        if found is None:
-            found = _find_action(
-                [probe for probe in _list(report.get("probes")) if isinstance(probe, dict)],
-                action,
-            )
         if found is not None:
             parts.append(
                 _render_selected_action(found, rendered_reports, output_relative)
@@ -1733,10 +1755,10 @@ def _render_default_details(report: dict[str, Any]) -> str:
     ]
     if summary:
         parts.append('<ul class="details-list">')
-        for key in sorted(summary):
+        for key in _sorted_string_keys(summary):
             parts.append(
                 "<li>"
-                + escape_html(str(key))
+                + escape_html(key)
                 + ": "
                 + escape_html(str(summary.get(key)))
                 + "</li>"
@@ -1756,11 +1778,11 @@ def _render_summary_section(report: dict[str, Any]) -> str:
         counts_parts.append(
             f"<tr><th>{escape_html(key)}</th><td>{escape_html(str(summary.get(key, 0)))}</td></tr>"
         )
-    for key in sorted(summary):
+    for key in _sorted_string_keys(summary):
         if key in {"ok", "error", "timeout", "not_advertised", "truncated"}:
             continue
         counts_parts.append(
-            f"<tr><th>{escape_html(str(key))}</th><td>{escape_html(str(summary[key]))}</td></tr>"
+            f"<tr><th>{escape_html(key)}</th><td>{escape_html(str(summary[key]))}</td></tr>"
         )
     total_atoms = _int_value(report.get("total_atoms"), 0)
     probes_issued = _int_value(report.get("probes_issued"), 0)
@@ -1799,11 +1821,7 @@ def _render_symbols_section(
     if not isinstance(outcome, dict):
         parts.append('<p class="muted">No document symbol result.</p>')
     elif outcome.get("status") != "ok":
-        parts.append(
-            '<p class="muted">status: '
-            + escape_html(_str_or_empty(outcome.get("status")))
-            + "</p>"
-        )
+        parts.append(_render_document_outcome_failure(outcome, "No document symbol result."))
     else:
         result = _dict(outcome.get("result"))
         tree = _render_symbol_items(
@@ -1890,7 +1908,7 @@ def _render_locations_section(
             continue
         probe_id = _str_or_empty(probe.get("probe_id"))
         results = _dict(probe.get("results"))
-        for method in sorted(results):
+        for method in _sorted_string_keys(results):
             outcome = results.get(method)
             if not isinstance(outcome, dict) or outcome.get("status") != "ok":
                 continue
@@ -2013,14 +2031,32 @@ def _render_capabilities_section(report: dict[str, Any]) -> str:
     return "".join(parts)
 
 
-def _document_section_result(
+def _document_section_outcome(
     report: dict[str, Any], method: str
 ) -> dict[str, Any] | None:
     outcome = _dict(report.get("document_results")).get(method)
-    if not isinstance(outcome, dict):
-        return None
-    result = outcome.get("result")
-    return result if isinstance(result, dict) else None
+    return outcome if isinstance(outcome, dict) else None
+
+
+def _render_document_outcome_failure(
+    outcome: dict[str, Any] | None, empty_text: str
+) -> str:
+    if outcome is None:
+        return '<p class="muted">' + escape_html(empty_text) + "</p>"
+    status = _str_or_empty(outcome.get("status")) or "unknown"
+    if status == "ok":
+        return ""
+    safe_status = _safe_class_token(status)
+    parts = [
+        '<p class="doc-status status-'
+        + safe_status
+        + '">status: '
+        + escape_html(status)
+        + "</p>"
+    ]
+    if outcome.get("error") is not None:
+        parts.append(_render_error(outcome.get("error")))
+    return "".join(parts)
 
 
 def _render_document_panel(
@@ -2032,15 +2068,21 @@ def _render_document_panel(
     renderer: Any,
     empty_text: str,
 ) -> str:
-    result = _document_section_result(report, method)
+    outcome = _document_section_outcome(report, method)
     parts = [
         '<section class="panel" data-section="' + escape_html(section) + '">',
         "<h2>" + escape_html(title) + "</h2>",
     ]
-    if result is None:
+    if outcome is None:
         parts.append('<p class="muted">' + escape_html(empty_text) + "</p>")
+    elif outcome.get("status") != "ok":
+        parts.append(_render_document_outcome_failure(outcome, empty_text))
     else:
-        parts.append(renderer(result))
+        result = outcome.get("result")
+        if isinstance(result, dict):
+            parts.append(renderer(result))
+        else:
+            parts.append('<p class="muted">' + escape_html(empty_text) + "</p>")
     parts.append("</section>")
     return "".join(parts)
 
@@ -2050,15 +2092,25 @@ def _render_links_section(
     rendered_reports: Mapping[str, str] | None,
     output_relative: str | None,
 ) -> str:
-    result = _document_section_result(report, "textDocument/documentLink")
+    outcome = _document_section_outcome(report, "textDocument/documentLink")
     parts = [
         '<section class="panel" data-section="links">',
         "<h2>Document Links</h2>",
     ]
-    if result is None:
+    if outcome is None:
         parts.append('<p class="muted">No document link result.</p>')
+    elif outcome.get("status") != "ok":
+        parts.append(
+            _render_document_outcome_failure(outcome, "No document link result.")
+        )
     else:
-        parts.append(_render_document_links(result, rendered_reports, output_relative))
+        result = outcome.get("result")
+        if isinstance(result, dict):
+            parts.append(
+                _render_document_links(result, rendered_reports, output_relative)
+            )
+        else:
+            parts.append('<p class="muted">No document link result.</p>')
     parts.append("</section>")
     return "".join(parts)
 
