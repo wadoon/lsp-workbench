@@ -311,7 +311,8 @@ def find_chrome(explicit: str | None) -> str | None:
         if _is_executable_file(env_chrome):
             return env_chrome
         found = shutil.which(env_chrome)
-        return found
+        if found and _is_executable_file(found):
+            return found
     for name in ("chromium", "google-chrome", "chrome"):
         found = shutil.which(name)
         if found:
@@ -345,6 +346,13 @@ def take_screenshot(
         f"--screenshot={png_path}",
         Path(html_path).resolve().as_uri(),
     ]
+
+    def cleanup_partial() -> None:
+        try:
+            png_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     try:
         proc = subprocess.run(
             command,
@@ -353,18 +361,22 @@ def take_screenshot(
             timeout=effective_timeout,
         )
     except subprocess.TimeoutExpired as exc:
+        cleanup_partial()
         raise RuntimeError(
             f"Chrome timed out after {effective_timeout:g}s"
         ) from exc
     except OSError as exc:
+        cleanup_partial()
         raise RuntimeError(f"failed to run Chrome {chrome!r}: {exc}") from exc
     if proc.returncode != 0:
+        cleanup_partial()
         detail = (proc.stderr or proc.stdout or "").strip()
         message = f"Chrome exited with status {proc.returncode}"
         if detail:
             message += f": {detail}"
         raise RuntimeError(message)
     if not png_path.is_file():
+        cleanup_partial()
         raise RuntimeError(f"Chrome did not create screenshot {png_path}")
 
 

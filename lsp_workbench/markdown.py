@@ -17,7 +17,7 @@ _HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
 _FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 _BLOCKQUOTE_RE = re.compile(r"^[ \t]{0,3}>[ \t]?(.*)$")
 _LANGUAGE_RE = re.compile(r"^[A-Za-z0-9_+#.-]+$")
-_URL_RE = re.compile(r"^https?://[^\s\x00-\x1f\x7f\"'<>`\\]+$", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://[^\s\x00-\x1f\x7f\"'<>`\\]+\Z", re.IGNORECASE)
 
 
 def escape_html(text: str) -> str:
@@ -49,7 +49,7 @@ def _starts_block(line: str) -> bool:
 
 
 def _is_allowed_url(url: str) -> bool:
-    if not _URL_RE.match(url):
+    if not _URL_RE.fullmatch(url):
         return False
     # Reject schemes with leading whitespace or control characters outright.
     return url.lower().startswith(("http://", "https://"))
@@ -89,7 +89,9 @@ def _parse_link(text: str, start: int) -> tuple[str, str, int] | None:
     return None
 
 
-def _render_inline(text: str) -> str:
+def _render_inline(text: str, depth: int = 0) -> str:
+    if depth > 20:
+        return escape_html(text)
     out: list[str] = []
     i = 0
     length = len(text)
@@ -114,7 +116,7 @@ def _render_inline(text: str) -> str:
             parsed = _parse_link(text, i + 1)
             if parsed is not None:
                 label, _url, end = parsed
-                out.append(_render_inline(label))
+                out.append(escape_html(label))
                 i = end
                 continue
 
@@ -127,11 +129,11 @@ def _render_inline(text: str) -> str:
                         '<a href="'
                         + escape_html(url)
                         + '" rel="noopener">'
-                        + _render_inline(label)
+                        + _render_inline(label, depth + 1)
                         + "</a>"
                     )
                 else:
-                    out.append(_render_inline(label))
+                    out.append(_render_inline(label, depth + 1))
                 i = end
                 continue
 
@@ -140,7 +142,9 @@ def _render_inline(text: str) -> str:
                 close = text.find("**", i + 2)
                 if close != -1 and close > i + 2:
                     out.append(
-                        "<strong>" + _render_inline(text[i + 2 : close]) + "</strong>"
+                        "<strong>"
+                        + _render_inline(text[i + 2 : close], depth + 1)
+                        + "</strong>"
                     )
                     i = close + 2
                     continue
@@ -149,7 +153,9 @@ def _render_inline(text: str) -> str:
                 continue
             close = text.find("*", i + 1)
             if close != -1 and close > i + 1:
-                out.append("<em>" + _render_inline(text[i + 1 : close]) + "</em>")
+                out.append(
+                    "<em>" + _render_inline(text[i + 1 : close], depth + 1) + "</em>"
+                )
                 i = close + 1
                 continue
             out.append("*")
@@ -162,7 +168,7 @@ def _render_inline(text: str) -> str:
 
 
 def _consume_list(
-    lines: list[str], start: int, base_indent: int
+    lines: list[str], start: int, base_indent: int, depth: int = 0
 ) -> tuple[str, int]:
     first = _match_list_item(lines[start])
     assert first is not None
@@ -184,14 +190,21 @@ def _consume_list(
             nested = _match_list_item(lines[i])
             if nested is None or nested[0] <= base_indent:
                 break
-            child_html, i = _consume_list(lines, i, nested[0])
+            child_html, i = _consume_list(lines, i, nested[0], depth + 1)
             children.append(child_html)
-        out.append("<li>" + _render_inline(content) + "".join(children) + "</li>")
+        out.append(
+            "<li>"
+            + _render_inline(content, depth)
+            + "".join(children)
+            + "</li>"
+        )
     out.append(f"</{tag}>")
     return "".join(out), i
 
 
-def _render_blocks(lines: list[str]) -> str:
+def _render_blocks(lines: list[str], depth: int = 0) -> str:
+    if depth > 20:
+        return "<p>" + escape_html("\n".join(lines)) + "</p>"
     parts: list[str] = []
     i = 0
     total = len(lines)
@@ -234,7 +247,9 @@ def _render_blocks(lines: list[str]) -> str:
             level = len(heading.group(1))
             content = (heading.group(2) or "").strip()
             content = re.sub(r"[ \t]+#+$", "", content).strip()
-            parts.append(f"<h{level}>{_render_inline(content)}</h{level}>")
+            parts.append(
+                f"<h{level}>{_render_inline(content, depth)}</h{level}>"
+            )
             i += 1
             continue
 
@@ -247,12 +262,16 @@ def _render_blocks(lines: list[str]) -> str:
                     break
                 inner_lines.append(matched.group(1))
                 i += 1
-            parts.append("<blockquote>" + _render_blocks(inner_lines) + "</blockquote>")
+            parts.append(
+                "<blockquote>"
+                + _render_blocks(inner_lines, depth + 1)
+                + "</blockquote>"
+            )
             continue
 
         item = _match_list_item(line)
         if item is not None:
-            list_html, i = _consume_list(lines, i, item[0])
+            list_html, i = _consume_list(lines, i, item[0], depth)
             parts.append(list_html)
             continue
 
@@ -262,7 +281,9 @@ def _render_blocks(lines: list[str]) -> str:
                 break
             paragraph_lines.append(lines[i].strip())
             i += 1
-        parts.append("<p>" + _render_inline("\n".join(paragraph_lines)) + "</p>")
+        parts.append(
+            "<p>" + _render_inline("\n".join(paragraph_lines), depth) + "</p>"
+        )
     return "".join(parts)
 
 

@@ -124,3 +124,30 @@ class MarkdownRobustnessTest(unittest.TestCase):
     def test_empty_inputs(self):
         self.assertEqual(render_markdown(""), "")
         self.assertEqual(render_markdown("   \n\n"), "")
+
+    def test_url_with_trailing_newline_is_not_linked(self):
+        html = render_markdown("[x](https://example.org/path\n)")
+        self.assertNotIn("<a", html)
+        self.assertIn("x", html)
+        from lsp_workbench.markdown import _is_allowed_url
+
+        self.assertTrue(_is_allowed_url("https://example.org/path"))
+        self.assertFalse(_is_allowed_url("https://example.org/path\n"))
+
+    def test_image_alt_text_is_plain_escaped_no_nested_markup(self):
+        html = render_markdown(
+            "![<b>**bold** [label](https://example.org)</b>](https://example.org/x.png)"
+        )
+        self.assertNotIn("<img", html)
+        self.assertNotIn("<a", html)
+        self.assertNotIn("<b>", html)
+        self.assertNotIn("<strong>", html)
+        self.assertIn(
+            "&lt;b&gt;**bold** [label](https://example.org)&lt;/b&gt;",
+            html,
+        )
+
+    def test_nesting_depth_guard(self):
+        html = render_markdown("> " * 60 + "deep")
+        self.assertIn("deep", html)
+        self.assertLessEqual(html.count("<blockquote>"), 21)

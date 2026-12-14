@@ -116,7 +116,7 @@ column only: external files are not read and no snippet is included unless
 
 - `0` — reports rendered (per-request errors/timeouts are recorded in the report)
 - `2` — usage/config error, invalid selection, or output write failure
-- `3` — server failed to start/initialize, or failed during the sweep (partial reports are still written)
+- `3` — server failed to start/initialize (no reports written), or failed mid-sweep (partial reports are written)
 - `4` — no input files matched
 - `5` — screenshot requested but Chrome is missing/failed
 

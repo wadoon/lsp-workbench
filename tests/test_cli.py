@@ -833,9 +833,21 @@ class CliTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 5, proc.stderr)
         self.assertEqual(proc.stdout, "")
 
-        # chrome fails -> 5
+        # chrome fails after creating a partial PNG -> 5 and cleanup
         failing = self.tmpdir / "bin" / "failing-chrome"
-        failing.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+        failing.write_text(
+            "#!/bin/sh\n"
+            "for arg in \"$@\"; do\n"
+            "  case \"$arg\" in\n"
+            "    --screenshot=*)\n"
+            "      p=\"${arg#--screenshot=}\"\n"
+            "      printf 'partial' > \"$p\"\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n"
+            "exit 7\n",
+            encoding="utf-8",
+        )
         failing.chmod(0o755)
         proc = self.run_cli(
             "render",
@@ -887,6 +899,46 @@ class CliTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             take_screenshot(html, stale, str(noop), "100x100", timeout=2.0)
         self.assertFalse(stale.exists())
+
+        partial_fail = bin_dir / "partial-fail-chrome"
+        partial_fail.write_text(
+            "#!/bin/sh\n"
+            "for arg in \"$@\"; do\n"
+            "  case \"$arg\" in\n"
+            "    --screenshot=*)\n"
+            "      p=\"${arg#--screenshot=}\"\n"
+            "      printf 'partial' > \"$p\"\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n"
+            "exit 7\n",
+            encoding="utf-8",
+        )
+        partial_fail.chmod(0o755)
+        fail_png = self.tmpdir / "partial-fail.png"
+        with self.assertRaises(RuntimeError):
+            take_screenshot(html, fail_png, str(partial_fail), "100x100", timeout=2.0)
+        self.assertFalse(fail_png.exists())
+
+        partial_timeout = bin_dir / "partial-timeout-chrome"
+        partial_timeout.write_text(
+            "#!/bin/sh\n"
+            "for arg in \"$@\"; do\n"
+            "  case \"$arg\" in\n"
+            "    --screenshot=*)\n"
+            "      p=\"${arg#--screenshot=}\"\n"
+            "      printf 'partial' > \"$p\"\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n"
+            "exec sleep 5\n",
+            encoding="utf-8",
+        )
+        partial_timeout.chmod(0o755)
+        timeout_png = self.tmpdir / "partial-timeout.png"
+        with self.assertRaises(RuntimeError):
+            take_screenshot(html, timeout_png, str(partial_timeout), "100x100", timeout=0.1)
+        self.assertFalse(timeout_png.exists())
 
     def test_cmd_render_output_guards_and_timeout_exit_5(self) -> None:
         from lsp_workbench import cli
@@ -1014,6 +1066,18 @@ class CliTest(unittest.TestCase):
                     parse_position(bad)
 
         self.assertIsNone(find_chrome("/nonexistent/chrome-binary"))
+
+        fallback_bin = self.tmpdir / "fallback-bin"
+        fallback_bin.mkdir()
+        chromium = fallback_bin / "chromium"
+        chromium.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        chromium.chmod(0o755)
+        with mock.patch.dict(
+            os.environ,
+            {"PATH": str(fallback_bin), "CHROME": "/nonexistent/env-chrome"},
+            clear=False,
+        ):
+            self.assertEqual(find_chrome(None), str(chromium))
 
         parser = build_parser()
         args = parser.parse_args(
