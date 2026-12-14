@@ -496,14 +496,11 @@ def _build_source_html(
                 + "</span>",
             )
 
-    # Collapse inline code actions per source line: deduplicate identical
-    # actions across all probes on the line and group the remaining actions by
-    # CodeAction.kind (like an editor's lightbulb menu).  Only one compact chip
-    # per kind is rendered, all in a single non-wrapping row at the line end.
-    line_action_groups: dict[
-        int,
-        dict[str, dict[str, Any]],
-    ] = {}
+    # Inline code actions are shown in a single non-wrapping row at the end of
+    # each source line.  Equal actions (identical payloads) repeated across
+    # probes are collapsed to their first occurrence; distinct actions are all
+    # kept and rendered with their own title.
+    line_actions: dict[int, dict[str, dict[str, Any]]] = {}
     for probe in _list(report.get("probes")):
         if not isinstance(probe, dict):
             continue
@@ -531,56 +528,50 @@ def _build_source_html(
             result = _dict(outcome.get("result"))
             if result.get("kind") != "code_actions":
                 continue
-            groups_for_line = line_action_groups.setdefault(probe_line, {})
+            actions_for_line = line_actions.setdefault(probe_line, {})
             for action_index, action in enumerate(_list(result.get("actions"))):
                 if not isinstance(action, dict):
                     continue
-                kind_value = action.get("kind")
-                kind = kind_value if isinstance(kind_value, str) else ""
                 title = _str_or_empty(action.get("title")) or "(untitled action)"
-                group = groups_for_line.setdefault(
-                    kind,
-                    {
-                        "titles": [],
-                        "seen_titles": set(),
-                        "probe_id": probe_id,
-                        "method": method,
-                        "action_index": action_index,
-                        "line": probe_line,
-                        "character": actual_col,
-                    },
+                fingerprint = json.dumps(
+                    action,
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    default=str,
                 )
-                if title not in group["seen_titles"]:
-                    group["seen_titles"].add(title)
-                    group["titles"].append(title)
+                if fingerprint in actions_for_line:
+                    continue
+                actions_for_line[fingerprint] = {
+                    "title": title,
+                    "kind": action.get("kind")
+                    if isinstance(action.get("kind"), str)
+                    else "",
+                    "probe_id": probe_id,
+                    "method": method,
+                    "action_index": action_index,
+                    "line": probe_line,
+                    "character": actual_col,
+                }
 
-    for line_no, groups in sorted(line_action_groups.items()):
+    for line_no, actions_for_line in sorted(line_actions.items()):
         chips: list[str] = []
-        for kind in sorted(groups, key=lambda value: (value == "", value)):
-            group = groups[kind]
-            titles = group["titles"]
-            if len(titles) == 1:
-                label = titles[0]
-            elif kind:
-                label = f"{kind} ({len(titles)})"
-            else:
-                label = f"{len(titles)} actions"
-            tooltip = "; ".join(titles)
+        for action_info in actions_for_line.values():
+            tooltip = action_info["kind"] or action_info["title"]
             chips.append(
                 '<button type="button" class="code-action" data-action-index="'
-                + str(group["action_index"])
+                + str(action_info["action_index"])
                 + '" data-probe="'
-                + escape_html(group["probe_id"])
+                + escape_html(action_info["probe_id"])
                 + '" data-method="'
-                + escape_html(group["method"])
+                + escape_html(action_info["method"])
                 + '" data-line="'
-                + str(group["line"])
+                + str(action_info["line"])
                 + '" data-character="'
-                + str(group["character"])
+                + str(action_info["character"])
                 + '" title="'
                 + escape_html(tooltip)
                 + '">'
-                + escape_html(label)
+                + escape_html(action_info["title"])
                 + "</button>"
             )
         add_insertion(

@@ -1017,22 +1017,22 @@ class RenderTest(unittest.TestCase):
         self.assertIn(".tok.is-selected", style)
         self.assertIn(".hl-active.hl-definition", style)
 
-    def test_inline_code_actions_collapsed_by_kind_on_one_line(self) -> None:
+    def test_inline_code_actions_deduplicated_equal_only_on_one_line(self) -> None:
         report = sample_report()
+        existing_action = copy.deepcopy(
+            report["probes"][2]["results"]["textDocument/codeAction"]["result"][
+                "actions"
+            ][0]
+        )
+        another_fix = {"title": "Another fix", "kind": "quickfix"}
+        extract = {"title": "Extract method", "kind": "refactor.extract"}
         actions_a = {
             "kind": "code_actions",
-            "actions": [
-                {"title": "Add name", "kind": "quickfix"},
-                {"title": "Another fix", "kind": "quickfix"},
-                {"title": "Extract method", "kind": "refactor.extract"},
-            ],
+            "actions": [existing_action, another_fix, extract],
         }
         actions_b = {
             "kind": "code_actions",
-            "actions": [
-                {"title": "Add name", "kind": "quickfix"},
-                {"title": "Extract method", "kind": "refactor.extract"},
-            ],
+            "actions": [copy.deepcopy(existing_action), copy.deepcopy(another_fix)],
         }
         report["probes"].extend(
             [
@@ -1056,11 +1056,11 @@ class RenderTest(unittest.TestCase):
         )
         html = render_report(report)
         self.assertEqual(html.count('class="code-actions-inline"'), 1)
-        self.assertEqual(html.count('class="code-action"'), 2)
-        self.assertIn(">quickfix (2)</button>", html)
+        self.assertEqual(html.count('class="code-action"'), 3)
+        self.assertEqual(html.count(">Add name</button>"), 1)
+        self.assertIn(">Another fix</button>", html)
         self.assertIn(">Extract method</button>", html)
-        self.assertIn('title="Add name; Another fix"', html)
-        self.assertNotIn(">Add name</button>", html)
+        self.assertNotIn("quickfix (", html)
         self.assertEqual(html, render_report(report))
 
     def test_app_js_selection_toggling_and_safe_markdown(self) -> None:
