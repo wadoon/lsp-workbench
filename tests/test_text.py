@@ -39,7 +39,11 @@ class TextTest(unittest.TestCase):
     def test_clamping_and_ranges(self):
         idx = LineIndex.from_text("a😀\nb")
         self.assertEqual(idx.position_to_offset(Position(0, 99)), 2)
-        self.assertEqual(idx.position_to_offset(Position(99, 0)), 5)
+        # Out-of-range lines clamp to the document end in Python offsets
+        # (slice-safe for non-BMP text, where len(text) != UTF-16 length).
+        self.assertEqual(idx.position_to_offset(Position(99, 0)), 4)
+        self.assertEqual(idx.position_to_offset(Position(99, 0)), len("a😀\nb"))
+        self.assertEqual(idx.offset_to_position(4), Position(1, 1))
         self.assertEqual(idx.position_to_offset(_unchecked_position(-1, -1)), 0)
         self.assertEqual(idx.offsets_to_range(0, 2), Range(Position(0, 0), Position(0, 3)))
         self.assertEqual(idx.range_offsets(Range(Position(0, 0), Position(0, 3))), (0, 2))

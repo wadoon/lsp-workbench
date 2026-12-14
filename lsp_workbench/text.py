@@ -68,7 +68,7 @@ class LineIndex:
     def position_to_offset(self, position: Position) -> int:
         line = max(0, position.line)
         if line >= self.line_count:
-            return _utf16_len(self._text)
+            return len(self._text)
         character = max(0, position.character)
         if character >= self._utf16_lengths[line]:
             return self._content_ends[line]
