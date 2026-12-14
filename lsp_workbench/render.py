@@ -496,6 +496,14 @@ def _build_source_html(
                 + "</span>",
             )
 
+    # Collapse inline code actions per source line: deduplicate identical
+    # actions across all probes on the line and group the remaining actions by
+    # CodeAction.kind (like an editor's lightbulb menu).  Only one compact chip
+    # per kind is rendered, all in a single non-wrapping row at the line end.
+    line_action_groups: dict[
+        int,
+        dict[str, dict[str, Any]],
+    ] = {}
     for probe in _list(report.get("probes")):
         if not isinstance(probe, dict):
             continue
@@ -523,28 +531,66 @@ def _build_source_html(
             result = _dict(outcome.get("result"))
             if result.get("kind") != "code_actions":
                 continue
+            groups_for_line = line_action_groups.setdefault(probe_line, {})
             for action_index, action in enumerate(_list(result.get("actions"))):
                 if not isinstance(action, dict):
                     continue
+                kind_value = action.get("kind")
+                kind = kind_value if isinstance(kind_value, str) else ""
                 title = _str_or_empty(action.get("title")) or "(untitled action)"
-                add_insertion(
-                    probe_line,
-                    pos,
-                    2,
-                    '<button type="button" class="code-action" data-action-index="'
-                    + str(action_index)
-                    + '" data-probe="'
-                    + escape_html(probe_id)
-                    + '" data-method="'
-                    + escape_html(method)
-                    + '" data-line="'
-                    + str(probe_line)
-                    + '" data-character="'
-                    + str(actual_col)
-                    + '">'
-                    + escape_html(title)
-                    + "</button>",
+                group = groups_for_line.setdefault(
+                    kind,
+                    {
+                        "titles": [],
+                        "seen_titles": set(),
+                        "probe_id": probe_id,
+                        "method": method,
+                        "action_index": action_index,
+                        "line": probe_line,
+                        "character": actual_col,
+                    },
                 )
+                if title not in group["seen_titles"]:
+                    group["seen_titles"].add(title)
+                    group["titles"].append(title)
+
+    for line_no, groups in sorted(line_action_groups.items()):
+        chips: list[str] = []
+        for kind in sorted(groups, key=lambda value: (value == "", value)):
+            group = groups[kind]
+            titles = group["titles"]
+            if len(titles) == 1:
+                label = titles[0]
+            elif kind:
+                label = f"{kind} ({len(titles)})"
+            else:
+                label = f"{len(titles)} actions"
+            tooltip = "; ".join(titles)
+            chips.append(
+                '<button type="button" class="code-action" data-action-index="'
+                + str(group["action_index"])
+                + '" data-probe="'
+                + escape_html(group["probe_id"])
+                + '" data-method="'
+                + escape_html(group["method"])
+                + '" data-line="'
+                + str(group["line"])
+                + '" data-character="'
+                + str(group["character"])
+                + '" title="'
+                + escape_html(tooltip)
+                + '">'
+                + escape_html(label)
+                + "</button>"
+            )
+        add_insertion(
+            line_no,
+            len(lines[line_no]),
+            2,
+            '<span class="code-actions-inline" aria-label="Code actions">'
+            + "".join(chips)
+            + "</span>",
+        )
 
     def picking_overlay(
         overlays: list[dict[str, Any]], a: int, b: int

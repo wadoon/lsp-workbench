@@ -1017,6 +1017,52 @@ class RenderTest(unittest.TestCase):
         self.assertIn(".tok.is-selected", style)
         self.assertIn(".hl-active.hl-definition", style)
 
+    def test_inline_code_actions_collapsed_by_kind_on_one_line(self) -> None:
+        report = sample_report()
+        actions_a = {
+            "kind": "code_actions",
+            "actions": [
+                {"title": "Add name", "kind": "quickfix"},
+                {"title": "Another fix", "kind": "quickfix"},
+                {"title": "Extract method", "kind": "refactor.extract"},
+            ],
+        }
+        actions_b = {
+            "kind": "code_actions",
+            "actions": [
+                {"title": "Add name", "kind": "quickfix"},
+                {"title": "Extract method", "kind": "refactor.extract"},
+            ],
+        }
+        report["probes"].extend(
+            [
+                {
+                    "probe_id": "p:000002",
+                    "kind": "position",
+                    "atom_index": 1,
+                    "position": [1, 2],
+                    "range": None,
+                    "results": {"textDocument/codeAction": _outcome(actions_a)},
+                },
+                {
+                    "probe_id": "p:000003",
+                    "kind": "position",
+                    "atom_index": 2,
+                    "position": [1, 6],
+                    "range": None,
+                    "results": {"textDocument/codeAction": _outcome(actions_b)},
+                },
+            ]
+        )
+        html = render_report(report)
+        self.assertEqual(html.count('class="code-actions-inline"'), 1)
+        self.assertEqual(html.count('class="code-action"'), 2)
+        self.assertIn(">quickfix (2)</button>", html)
+        self.assertIn(">Extract method</button>", html)
+        self.assertIn('title="Add name; Another fix"', html)
+        self.assertNotIn(">Add name</button>", html)
+        self.assertEqual(html, render_report(report))
+
     def test_app_js_selection_toggling_and_safe_markdown(self) -> None:
         html = render_report(sample_report())
         js = html.split("<script>", 1)[1].split("</script>", 1)[0]
