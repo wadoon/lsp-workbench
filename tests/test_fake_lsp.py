@@ -71,3 +71,50 @@ class FakeLspTest(unittest.TestCase):
         p2.send_request_raw("textDocument/hover", {"textDocument": {"uri": "file:///x"}, "position": {"line": 0, "character": 0}})
         self.assertIsNone(p2.recv(3.0))
         self.assertIsNotNone(p2.wait(3.0))
+
+    def test_didclose_cancels_pending_push_and_late_diagnostics(self):
+        p, root = self.start(
+            capabilities={"hoverProvider": True},
+            push_diagnostics={"Demo.java": [{"range": {"start": {"line": 0, "character": 0},
+                                                         "end": {"line": 0, "character": 1}},
+                                              "message": "push", "severity": 1}],
+                              "delay_ms": 200},
+            late_push={"filename": "Demo.java", "delay_ms": 250,
+                       "diagnostics": [{"range": {"start": {"line": 0, "character": 0},
+                                                  "end": {"line": 0, "character": 1}},
+                                        "message": "late", "severity": 2}]})
+        p.request("initialize", {"capabilities": {}}); p.notify("initialized", {})
+        uri = (root / "Demo.java").as_uri()
+        p.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "java",
+                                                           "version": 1, "text": "class Demo {}"}})
+        p.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+        self.assertIsNone(p.recv(0.4))
+
+    def test_late_push_delivered_after_didopen(self):
+        p, root = self.start(
+            capabilities={"hoverProvider": True},
+            late_push={"filename": "Demo.java", "delay_ms": 30,
+                       "diagnostics": [{"range": {"start": {"line": 0, "character": 0},
+                                                  "end": {"line": 0, "character": 1}},
+                                        "message": "late", "severity": 2}]})
+        p.request("initialize", {"capabilities": {}}); p.notify("initialized", {})
+        uri = (root / "Demo.java").as_uri()
+        p.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "java",
+                                                           "version": 1, "text": "class Demo {}"}})
+        msg = p.recv(2.0)
+        self.assertIsNotNone(msg)
+        self.assertEqual(msg["method"], "textDocument/publishDiagnostics")
+        self.assertEqual(msg["params"]["uri"], uri)
+        self.assertEqual(msg["params"]["diagnostics"][0]["message"], "late")
+
+    def test_pull_diagnostics(self):
+        p, root = self.start(
+            capabilities=FULL_CAPABILITIES,
+            pull_diagnostics={"Demo.java": [{"range": {"start": {"line": 0, "character": 0},
+                                                        "end": {"line": 0, "character": 1}},
+                                              "message": "pull", "severity": 3}]})
+        p.request("initialize", {"capabilities": {}}); p.notify("initialized", {})
+        uri = (root / "Demo.java").as_uri()
+        res = p.request("textDocument/diagnostic", {"textDocument": {"uri": uri}})
+        self.assertEqual(res["result"]["kind"], "full")
+        self.assertEqual(res["result"]["items"][0]["message"], "pull")

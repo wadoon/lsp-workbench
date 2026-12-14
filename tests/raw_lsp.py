@@ -19,9 +19,12 @@ for _spec in METHODS:
     if _root == "renameProvider":
         FULL_CAPABILITIES[_root] = {"prepareProvider": True}
     elif "resolveProvider" in _parts:
-        FULL_CAPABILITIES[_root] = {"resolveProvider": True}
+        _existing = FULL_CAPABILITIES.get(_root)
+        _value = _existing if isinstance(_existing, dict) else {}
+        _value.setdefault("resolveProvider", True)
+        FULL_CAPABILITIES[_root] = _value
     else:
-        FULL_CAPABILITIES[_root] = True
+        FULL_CAPABILITIES.setdefault(_root, True)
 
 
 def write_config(directory: Path, root: Path, **overrides: Any) -> Path:

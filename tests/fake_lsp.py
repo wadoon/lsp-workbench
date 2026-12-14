@@ -2,6 +2,16 @@
 
 Run as ``python3 tests/fake_lsp.py`` with ``FAKE_LSP_CONFIG`` pointing at a
 JSON config file (see ``tests/raw_lsp.py:write_config``).
+
+Log formats:
+- ``request_log`` appends one JSON object per received request or notification:
+  ``{"method": <str>, "params": <any>}``.
+- ``client_response_log`` appends one JSON object per client response to a
+  server request: ``{"id": <any>, "result": <any>}`` or
+  ``{"id": <any>, "error": <any>}``.
+- ``server_requests[].expect``, when present, is validated against the client
+  response (``"result"``, ``"error"``, or a literal expected result value);
+  mismatches are reported on stderr without changing the log format.
 """
 
 from __future__ import annotations
@@ -61,6 +71,9 @@ class FakeLsp:
         self._next_server_id = 1
         self._tasks: set[asyncio.Task[Any]] = set()
         self._request_tasks: dict[Any, asyncio.Task[Any]] = {}
+        self._diagnostic_tasks: dict[str, set[asyncio.Task[Any]]] = {}
+        self._open_documents: set[str] = set()
+        self._expected_client_responses: dict[Any, Any] = {}
         self._buffer = bytearray()
         self._exit_event: asyncio.Event | None = None
         self._shutdown_received = False
@@ -89,6 +102,23 @@ class FakeLsp:
         else:
             entry = {"id": msg.get("id"), "result": msg.get("result")}
         self._log_line(self.client_response_log_path, entry)
+
+    def _validate_client_response(self, msg: dict[str, Any]) -> None:
+        msg_id = msg.get("id")
+        if msg_id not in self._expected_client_responses:
+            return
+        expect = self._expected_client_responses.pop(msg_id)
+        if expect == "error":
+            ok = "error" in msg
+        elif expect == "result":
+            ok = "result" in msg
+        else:
+            ok = "result" in msg and msg.get("result") == expect
+        if not ok:
+            print(
+                f"fake_lsp: response for {msg_id!r} did not match expect={expect!r}: {msg!r}",
+                file=sys.stderr,
+            )
 
     def _new_server_id(self) -> str:
         server_id = f"s{self._next_server_id}"
@@ -151,6 +181,7 @@ class FakeLsp:
         params = msg.get("params")
         if method is None:
             self._log_client_response(msg)
+            self._validate_client_response(msg)
             return
         self._log_request(method, params)
         if "id" in msg:
@@ -167,6 +198,8 @@ class FakeLsp:
             self._finish(exit_code=0 if self._shutdown_received else 1)
         elif method == "textDocument/didOpen":
             self._schedule_did_open(params or {})
+        elif method == "textDocument/didClose":
+            self._handle_did_close(params or {})
         elif method == "$/cancelRequest":
             cancel_id = (params or {}).get("id")
             task = self._request_tasks.get(cancel_id)
@@ -383,12 +416,16 @@ class FakeLsp:
         message: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if msg_id is not None:
             message["id"] = msg_id
+            if "expect" in entry:
+                self._expected_client_responses[msg_id] = entry["expect"]
         if params is not None:
             message["params"] = params
         self._send(message)
 
     def _schedule_did_open(self, params: dict[str, Any]) -> None:
         uri = ((params.get("textDocument") or {}).get("uri")) or ""
+        if uri:
+            self._open_documents.add(uri)
         push = self.config.get("push_diagnostics")
         if isinstance(push, dict):
             delay_ms = float(push.get("delay_ms", 0))
@@ -396,11 +433,7 @@ class FakeLsp:
                 if key == "delay_ms" or not isinstance(diagnostics, list):
                     continue
                 if _uri_matches(uri, key):
-                    self._spawn(
-                        self._send_delayed_diagnostics(
-                            uri, diagnostics, delay_ms
-                        )
-                    )
+                    self._spawn_diagnostic(uri, diagnostics, delay_ms)
         late = self.config.get("late_push")
         late_entries: list[dict[str, Any]]
         if isinstance(late, dict):
@@ -411,13 +444,39 @@ class FakeLsp:
             late_entries = []
         for entry in late_entries:
             if _uri_matches(uri, entry.get("filename", "")):
-                self._spawn(
-                    self._send_delayed_diagnostics(
-                        uri,
-                        entry.get("diagnostics") or [],
-                        float(entry.get("delay_ms", 0)),
-                    )
+                self._spawn_diagnostic(
+                    uri,
+                    entry.get("diagnostics") or [],
+                    float(entry.get("delay_ms", 0)),
                 )
+
+    def _handle_did_close(self, params: dict[str, Any]) -> None:
+        uri = ((params.get("textDocument") or {}).get("uri")) or ""
+        if not uri:
+            return
+        self._open_documents.discard(uri)
+        for task in self._diagnostic_tasks.pop(uri, set()):
+            if not task.done():
+                task.cancel()
+
+    def _spawn_diagnostic(
+        self, uri: str, diagnostics: list[Any], delay_ms: float
+    ) -> None:
+        task = self._spawn(
+            self._send_delayed_diagnostics(uri, diagnostics, delay_ms)
+        )
+        pending = self._diagnostic_tasks.setdefault(uri, set())
+        pending.add(task)
+
+        def _cleanup(done: asyncio.Task[Any]) -> None:
+            tasks_for_uri = self._diagnostic_tasks.get(uri)
+            if tasks_for_uri is None:
+                return
+            tasks_for_uri.discard(done)
+            if not tasks_for_uri:
+                self._diagnostic_tasks.pop(uri, None)
+
+        task.add_done_callback(_cleanup)
 
     async def _send_delayed_diagnostics(
         self, uri: str, diagnostics: list[Any], delay_ms: float
