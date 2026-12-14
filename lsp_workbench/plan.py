@@ -56,7 +56,6 @@ METHODS: tuple[MethodSpec, ...] = (
     MethodSpec("codeLens/resolve", "resolve", "codeLensProvider.resolveProvider", "Resolve Code Lens"),
     MethodSpec("inlayHint/resolve", "resolve", "inlayHintProvider.resolveProvider", "Resolve Inlay Hint"),
     MethodSpec("documentLink/resolve", "resolve", "documentLinkProvider.resolveProvider", "Resolve Document Link"),
-    MethodSpec("completionItem/resolve", "resolve", "completionProvider.resolveProvider", "Resolve Completion Item"),
     # workspace probe
     MethodSpec("workspace/symbol", "workspace", "workspaceSymbolProvider", "Workspace Symbols"),
 )
@@ -163,18 +162,10 @@ def build_plan(
         for index, key in enumerate(sorted(position_keys))
     )
 
-    # Range probes are deduplicated by atom text (first occurrence wins), so
-    # repeated identifiers share one range probe; diagnostic ranges are merged
-    # and exact-duplicate ranges collapse.
-    atom_by_range: dict[tuple[int, int, int, int], Atom] = {}
-    seen_atom_texts: set[str] = set()
-    for atom in retained:
-        if atom.text in seen_atom_texts:
-            continue
-        seen_atom_texts.add(atom.text)
-        atom_by_range.setdefault(
-            (atom.line, atom.character, atom.end_line, atom.end_character), atom
-        )
+    atom_by_range: dict[tuple[int, int, int, int], Atom] = {
+        (atom.line, atom.character, atom.end_line, atom.end_character): atom
+        for atom in retained
+    }
     range_keys = set(atom_by_range)
     range_keys.update(tuple(range_) for range_ in diagnostic_ranges)
     ranges = tuple(
@@ -393,7 +384,6 @@ _RESOLVE_CLASSES: dict[str, type] = {
     "codeLens/resolve": types.CodeLens,
     "inlayHint/resolve": types.InlayHint,
     "documentLink/resolve": types.DocumentLink,
-    "completionItem/resolve": types.CompletionItem,
 }
 
 

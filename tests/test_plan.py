@@ -8,9 +8,9 @@ def spec(method):
     return next(m for m in METHODS if m.method == method)
 
 class PlanTest(unittest.TestCase):
-    def test_registry_has_29_methods(self):
-        self.assertEqual(len(METHODS), 29)
-        self.assertEqual(len({m.method for m in METHODS}), 29)
+    def test_registry_has_28_methods(self):
+        self.assertEqual(len(METHODS), 28)
+        self.assertEqual(len({m.method for m in METHODS}), 28)
         self.assertEqual(spec("textDocument/hover").capability, "hoverProvider")
         self.assertEqual(spec("codeLens/resolve").capability, "codeLensProvider.resolveProvider")
 
@@ -72,7 +72,8 @@ class PlanTest(unittest.TestCase):
                           diagnostic_ranges=[(0, 0, 0, 1)])
         self.assertEqual([(p.position, p.probe_id) for p in plan.positions],
                          [((0, 0), "p:000000"), ((0, 2), "p:000001")])
-        self.assertEqual([p.range for p in plan.ranges], [(0, 0, 0, 1)])  # atom + diagnostic deduped
+        self.assertEqual([p.range for p in plan.ranges], [(0, 0, 0, 1), (0, 2, 0, 3)])  # diagnostic duplicate deduped
+        self.assertEqual([p.probe_id for p in plan.ranges], ["r:000000", "r:000001"])
         self.assertEqual(plan.workspace_queries, ("x",))
         self.assertIsNotNone(plan.workspace_query_method)
 
