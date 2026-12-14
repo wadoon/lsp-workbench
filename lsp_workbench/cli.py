@@ -29,6 +29,9 @@ class CliUsageError(ValueError):
     """Raised for invalid command-line values or combinations."""
 
 
+SCREENSHOT_TIMEOUT = 60.0
+
+
 # -- argument parsing -------------------------------------------------------
 
 
@@ -321,14 +324,18 @@ def take_screenshot(
     png_path: Path,
     chrome: str,
     viewport: str,
+    *,
+    timeout: float | None = None,
 ) -> None:
     """Capture ``html_path`` into ``png_path`` with headless Chrome."""
     width, height = _parse_viewport(viewport)
+    effective_timeout = SCREENSHOT_TIMEOUT if timeout is None else timeout
     png_path = Path(png_path)
     try:
         png_path.parent.mkdir(parents=True, exist_ok=True)
+        png_path.unlink(missing_ok=True)
     except OSError as exc:
-        raise RuntimeError(f"cannot create screenshot directory: {exc}") from exc
+        raise RuntimeError(f"cannot prepare screenshot path: {exc}") from exc
     command = [
         chrome,
         "--headless=new",
@@ -339,7 +346,16 @@ def take_screenshot(
         Path(html_path).resolve().as_uri(),
     ]
     try:
-        proc = subprocess.run(command, capture_output=True, text=True)
+        proc = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=effective_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"Chrome timed out after {effective_timeout:g}s"
+        ) from exc
     except OSError as exc:
         raise RuntimeError(f"failed to run Chrome {chrome!r}: {exc}") from exc
     if proc.returncode != 0:
@@ -445,6 +461,8 @@ def _resolve_action_title(
 ) -> int | None:
     for report in reports:
         probes = _selection_probes(report, line, character)
+        if not probes:
+            continue
         for probe in probes:
             for _method, actions in _probe_action_lists(probe):
                 for index, action in enumerate(actions):
@@ -492,11 +510,28 @@ async def _run_session(
     finally:
         try:
             await session.stop()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(
+                f"lspwb: warning: failed to stop server: {exc}",
+                file=sys.stderr,
+            )
+
+
+def _report_path(report: Any) -> str | None:
+    if not isinstance(report, dict):
+        return None
+    path = report.get("path")
+    if isinstance(path, str) and path:
+        return path
+    return None
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
+    raw_files = list(args.files or [])
+    if not raw_files:
+        print("lspwb: no files matched", file=sys.stderr)
+        return 4
+
     config_path = _resolve_config_path(args)
     presets = load_presets(config_path)
     preset = resolve_server(
@@ -513,11 +548,6 @@ def _cmd_render(args: argparse.Namespace) -> int:
     )
     if not root.is_dir():
         raise CliUsageError(f"--root is not a directory: {args.root}")
-
-    raw_files = list(args.files or [])
-    if not raw_files:
-        print("lspwb: no files matched", file=sys.stderr)
-        return 4
 
     resolved_files: list[Path] = []
     for raw in raw_files:
@@ -591,6 +621,25 @@ def _cmd_render(args: argparse.Namespace) -> int:
         print(f"lspwb: server failed to start: {exc}", file=sys.stderr)
         return 3
 
+    if not output.files:
+        print("lspwb: server produced no file reports", file=sys.stderr)
+        if output.server_failed:
+            return 3
+        return 5 if args.screenshot is not None else 2
+
+    report_paths: list[tuple[dict[str, Any], str]] = []
+    for report in output.files:
+        relative = _report_path(report)
+        if relative is None:
+            print(
+                "lspwb: file report is missing its workspace-relative path",
+                file=sys.stderr,
+            )
+            if output.server_failed:
+                return 3
+            return 5 if args.screenshot is not None else 2
+        report_paths.append((report, relative))
+
     if (
         state is not None
         and state.get("mode") == "selection"
@@ -610,17 +659,12 @@ def _cmd_render(args: argparse.Namespace) -> int:
         state = {**state, "action": resolved_action}
 
     out_dir = Path(args.out)
-    rendered_reports: dict[str, str] = {}
-    for report in output.files:
-        relative = report.get("path")
-        if isinstance(relative, str) and relative:
-            rendered_reports[relative] = relative + ".html"
+    rendered_reports: dict[str, str] = {
+        relative: relative + ".html" for _report, relative in report_paths
+    }
 
     try:
-        for report in output.files:
-            relative = report.get("path")
-            if not isinstance(relative, str) or not relative:
-                continue
+        for report, relative in report_paths:
             output_relative = relative + ".html"
             html = render_report(
                 report,
@@ -644,7 +688,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         return 2
 
     if args.screenshot is not None:
-        html_path = out_dir / (output.files[0]["path"] + ".html")
+        html_path = out_dir / (report_paths[0][1] + ".html")
         png_path = Path(args.screenshot)
         try:
             take_screenshot(

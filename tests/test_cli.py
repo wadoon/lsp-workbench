@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from tests import fake_lsp
 from tests.raw_lsp import write_config
@@ -337,6 +341,9 @@ class CliTest(unittest.TestCase):
             ["--show-all", "--select", "textDocument/hover@0:6"],
             ["--show-all", "--position", "0:6", "--method", "textDocument/hover"],
             ["--show-all", "--method", "textDocument/hover"],
+            ["--show-all", "--action", "0", "--action-at", "0:6"],
+            ["--show-all", "--action-at", "0:6"],
+            ["--show-all", "--action", "Add fix"],
             ["--action", "0"],
             ["--action-at", "0:6"],
             ["--position", "0:6"],
@@ -573,6 +580,50 @@ class CliTest(unittest.TestCase):
         self.assertEqual(proc.stdout, "")
         self.assertIn("no files matched", proc.stderr.lower())
 
+        # Zero positional files wins even without --server/--config.
+        proc = self.run_cli("render")
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("no files matched", proc.stderr.lower())
+
+    def test_help_exits_0(self) -> None:
+        for argv, marker in (
+            (["--help"], "render"),
+            (["render", "--help"], "--screenshot"),
+            (["servers", "--help"], "--config"),
+        ):
+            with self.subTest(argv=argv):
+                proc = self.run_cli(*argv)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(marker, proc.stdout)
+                self.assertEqual(proc.stderr, "")
+
+    def test_default_config_resolution(self) -> None:
+        project = self.tmpdir / "project"
+        project.mkdir()
+        self.write_preset(directory=project)
+        proc = self.run_cli("servers", cwd=project)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("fake\t", proc.stdout)
+
+        config = self.make_config(subdir="cfg-default")
+        out = self.tmpdir / "out-default-config"
+        proc = self.run_cli(
+            "render",
+            "--server",
+            "fake",
+            "--root",
+            str(self.root),
+            "--out",
+            str(out),
+            *FAST,
+            str(self.demo),
+            cwd=project,
+            env=self.fake_env(config),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((out / "Demo.java.html").exists())
+
     def test_missing_server_command_exit_3(self) -> None:
         proc = self.run_cli(
             "render",
@@ -807,6 +858,144 @@ class CliTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 5, proc.stderr)
         self.assertEqual(proc.stdout, "")
         self.assertFalse((self.tmpdir / "fail.png").exists())
+
+    # -- screenshot helper timeout / freshness --------------------------
+    def test_take_screenshot_timeout_and_stale_png(self) -> None:
+        from lsp_workbench.cli import take_screenshot
+
+        html = self.tmpdir / "page.html"
+        html.write_text("<html></html>", encoding="utf-8")
+        bin_dir = self.tmpdir / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+
+        slow = bin_dir / "slow-chrome"
+        slow.write_text("#!/bin/sh\nexec sleep 5\n", encoding="utf-8")
+        slow.chmod(0o755)
+        png = self.tmpdir / "timeout.png"
+        png.write_text("stale", encoding="utf-8")
+        started = time.monotonic()
+        with self.assertRaises(RuntimeError):
+            take_screenshot(html, png, str(slow), "100x100", timeout=0.1)
+        self.assertLess(time.monotonic() - started, 3.0)
+        self.assertFalse(png.exists())
+
+        noop = bin_dir / "noop-chrome"
+        noop.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        noop.chmod(0o755)
+        stale = self.tmpdir / "stale.png"
+        stale.write_text("old screenshot", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            take_screenshot(html, stale, str(noop), "100x100", timeout=2.0)
+        self.assertFalse(stale.exists())
+
+    def test_cmd_render_output_guards_and_timeout_exit_5(self) -> None:
+        from lsp_workbench import cli
+        from lsp_workbench.sweep import SweepOutput
+
+        parser = cli.build_parser()
+
+        def args_for(*extra: str) -> Any:
+            return parser.parse_args(
+                [
+                    "render",
+                    "--server",
+                    "fake",
+                    "--root",
+                    str(self.root),
+                    "--out",
+                    str(self.tmpdir / "out-guard"),
+                    "--config",
+                    str(self.cfg),
+                    *FAST,
+                    *extra,
+                    str(self.demo),
+                ]
+            )
+
+        def run_with(output: SweepOutput, *extra: str) -> tuple[int, str]:
+            stderr = io.StringIO()
+            with mock.patch.object(
+                cli, "_run_session", new=mock.AsyncMock(return_value=output)
+            ):
+                with redirect_stderr(stderr):
+                    code = cli._cmd_render(args_for(*extra))
+            return code, stderr.getvalue()
+
+        code, err = run_with(SweepOutput(files=[], server_failed=True))
+        self.assertEqual(code, 3)
+        self.assertTrue(err.strip())
+        code, err = run_with(SweepOutput(files=[], server_failed=False))
+        self.assertEqual(code, 2)
+        self.assertTrue(err.strip())
+
+        argv_log = self.tmpdir / "guard-argv.txt"
+        chrome = self.make_fake_chrome("guard-chrome", argv_log=argv_log)
+        png = self.tmpdir / "guard.png"
+        code, err = run_with(
+            SweepOutput(files=[], server_failed=False),
+            "--screenshot",
+            str(png),
+            "--chrome",
+            str(chrome),
+        )
+        self.assertEqual(code, 5)
+        self.assertTrue(err.strip())
+
+        malformed = SweepOutput(
+            files=[{"text": "class Demo {}"}], server_failed=False
+        )
+        code, err = run_with(malformed)
+        self.assertEqual(code, 2)
+        self.assertTrue(err.strip())
+        code, err = run_with(
+            malformed,
+            "--screenshot",
+            str(png),
+            "--chrome",
+            str(chrome),
+        )
+        self.assertEqual(code, 5)
+        self.assertTrue(err.strip())
+        code, err = run_with(
+            SweepOutput(
+                files=[{"text": "class Demo {}"}], server_failed=True
+            )
+        )
+        self.assertEqual(code, 3)
+        self.assertTrue(err.strip())
+
+        slow = self.tmpdir / "bin" / "slow-cli-chrome"
+        slow.write_text("#!/bin/sh\nexec sleep 5\n", encoding="utf-8")
+        slow.chmod(0o755)
+        report = {
+            "path": "Demo.java",
+            "text": "class Demo {}",
+            "probes": [],
+            "summary": {},
+        }
+        timeout_png = self.tmpdir / "timeout-cli.png"
+        stderr = io.StringIO()
+        with mock.patch.object(
+            cli,
+            "_run_session",
+            new=mock.AsyncMock(
+                return_value=SweepOutput(files=[report], server_failed=False)
+            ),
+        ), mock.patch.object(cli, "SCREENSHOT_TIMEOUT", 0.1):
+            with redirect_stderr(stderr):
+                code = cli._cmd_render(
+                    args_for(
+                        "--screenshot",
+                        str(timeout_png),
+                        "--chrome",
+                        str(slow),
+                        "--viewport",
+                        "100x100",
+                    )
+                )
+        self.assertEqual(code, 5)
+        self.assertIn("screenshot failed", stderr.getvalue())
+        self.assertFalse(timeout_png.exists())
 
     # -- direct helper API ----------------------------------------------
     def test_public_helpers(self) -> None:
