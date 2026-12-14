@@ -304,7 +304,7 @@ class LspSession:
         settings: dict[str, Any] | None = None,
     ) -> None:
         self._preset = preset
-        self._root = Path(root)
+        self._root = self._path_key(root)
         self._timeout = timeout
         self._diagnostics_wait = diagnostics_wait
         self._registration_wait = registration_wait
@@ -372,6 +372,10 @@ class LspSession:
     @property
     def registrations_log(self) -> list[dict[str, Any]]:
         return [dict(entry) for entry in self._registrations_log]
+
+    @property
+    def late_push_diagnostics(self) -> list[dict[str, Any]]:
+        return copy.deepcopy(self._late_push_diagnostics)
 
     @property
     def alive(self) -> bool:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import os
 import sys
 import tempfile
@@ -28,11 +27,6 @@ from tests.session_util import (
     server_requests_fixture,
     start_session,
 )
-
-# Keep pygls' own warnings (e.g. unknown server request logging) out of test output.
-logging.getLogger("pygls").addHandler(logging.NullHandler())
-logging.getLogger("pygls").propagate = False
-
 
 def _temp_log(case: unittest.TestCase, name: str) -> Path:
     fd, path = tempfile.mkstemp(prefix=name)
@@ -120,6 +114,36 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(params["capabilities"]["workspace"]["configuration"])
         self.assertIn("initialized", read_request_methods(log))
+        await sess.stop()
+
+    async def test_plain_dict_params_are_structured_for_wire(self):
+        log = _temp_log(self, "plain-params-log")
+        root, cfg = make_ws(
+            self, capabilities={"hoverProvider": True}, request_log=log
+        )
+        sess = await self._start(root, cfg)
+        uri = (root / "Demo.java").as_uri()
+        outcome = await sess.request(
+            "textDocument/hover",
+            {
+                "textDocument": {"uri": uri},
+                "position": {"line": 0, "character": 6},
+            },
+        )
+        self.assertEqual(outcome.status, OutcomeStatus.OK)
+        entries = [
+            json.loads(line)
+            for line in log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        hover = next(e for e in entries if e["method"] == "textDocument/hover")
+        self.assertEqual(
+            hover["params"],
+            {
+                "textDocument": {"uri": uri},
+                "position": {"line": 0, "character": 6},
+            },
+        )
         await sess.stop()
 
     async def test_request_outcomes(self):
@@ -342,7 +366,16 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([d["message"] for d in snap], ["A", "B"])
         self.assertEqual(snap[0]["severity"], 1)
         self.assertEqual(snap[1]["severity"], 2)
-        await asyncio.sleep(0.7)
+        for _ in range(30):
+            if sess.late_push_diagnostics:
+                break
+            await asyncio.sleep(0.05)
+        late = [
+            item["message"]
+            for entry in sess.late_push_diagnostics
+            for item in entry["diagnostics"]
+        ]
+        self.assertEqual(late, ["C"])
         self.assertEqual(
             [d["message"] for d in sess.diagnostics_snapshot(path)], ["A", "B"]
         )
@@ -381,7 +414,12 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
     async def test_server_requests_and_logs(self):
         root, cfg = make_ws(self, **server_requests_fixture("client_responses.jsonl"))
         log = root.parent / "client_responses.jsonl"
-        sess = await self._start(root, cfg, settings={"lint": True})
+        with self.assertLogs("pygls", level="WARNING") as captured:
+            sess = await self._start(root, cfg, settings={"lint": True})
+        self.assertTrue(
+            any("workspace/unknown" in line for line in captured.output),
+            captured.output,
+        )
         for _ in range(50):
             if log.exists() and len(log.read_text().splitlines()) >= 4:
                 break
