@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lsp-workbench"
+version = "0.1.0"
+description = "Exhaustive LSP test bench with three-column HTML reports"
+requires-python = ">=3.14"
+license = "GPL-3.0-or-later"
+dependencies = ["pygls>=3,<4"]
+
+[project.scripts]
+lspwb = "lsp_workbench.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["lsp_workbench*"]
+
+[tool.setuptools.package-data]
+lsp_workbench = ["assets/*.css", "assets/*.js"]
