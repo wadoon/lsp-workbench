@@ -102,7 +102,7 @@ class SweepTest(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIn(key, rep)
         self.assertEqual(rep["path"], "Demo.java")
-        self.assertEqual(rep["uri"], self.demo.as_uri())
+        self.assertEqual(rep["uri"], "Demo.java")
         self.assertEqual(rep["language_id"], "java")
         self.assertEqual(rep["text"], "class Demo { int x; }")
         self.assertEqual(
@@ -314,10 +314,15 @@ class SweepTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_workspace_path_scrubbed_everywhere(self) -> None:
         root_text = str(self.root)
+        definition_location = {
+            "uri": self.demo.as_uri(),
+            "range": _range(0, 0, 0, 5),
+        }
         sess = await self._start(
             capabilities={
                 "hoverProvider": True,
                 "definitionProvider": True,
+                "referencesProvider": True,
                 "experimentalProvider": {"note": f"at {root_text}/Demo.java"},
             },
             responses={
@@ -326,10 +331,11 @@ class SweepTest(unittest.IsolatedAsyncioTestCase):
                         "kind": "markdown",
                         "value": f"hover at {root_text}/Demo.java",
                     }
-                }
+                },
+                "textDocument/definition": [definition_location],
             },
             errors={
-                "textDocument/definition": {
+                "textDocument/references": {
                     "code": -32603,
                     "message": f"failed at {root_text}/Demo.java",
                 }
@@ -357,30 +363,28 @@ class SweepTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Demo.java", hover["result"]["markdown"])
         self.assertNotIn(root_text, hover["result"]["markdown"])
         definition = rep["probes"][0]["results"]["textDocument/definition"]
-        self.assertEqual(definition["status"], "error")
-        self.assertIn("Demo.java", definition["error"]["message"])
-        self.assertNotIn(root_text, definition["error"]["message"])
+        self.assertEqual(definition["status"], "ok")
+        location = definition["result"]["locations"][0]
+        self.assertEqual(location["workspace_path"], "Demo.java")
+        self.assertEqual(location["uri"], "Demo.java")
+        self.assertEqual(location["path"], "Demo.java")
+        self.assertEqual(location["snippet"], "class Demo { int x; }")
+        references = rep["probes"][0]["results"]["textDocument/references"]
+        self.assertEqual(references["status"], "error")
+        self.assertIn("Demo.java", references["error"]["message"])
+        self.assertNotIn(root_text, references["error"]["message"])
         self.assertEqual(
             rep["diagnostics"][0]["message"], "diagnostic at Demo.java"
         )
         self.assertEqual(rep["server_log"][0]["message"], "logged at Demo.java")
-        for field in (
-            rep["probes"],
-            rep["diagnostics"],
-            rep["server_log"],
-            rep["errors"],
-            rep["capabilities"],
-            rep["initialize_result"],
-            rep["document_results"],
-            rep["resolve_results"],
-            rep["workspace_results"],
-        ):
-            self.assertNotIn(root_text, json.dumps(field))
+        self.assertEqual(rep["uri"], "Demo.java")
+        self.assertNotIn(root_text, rep["uri"])
         self.assertIn(
             "Demo.java", rep["capabilities"]["base"]["experimentalProvider"]["note"]
         )
         self.assertIn("experimentalProvider", rep["capabilities"]["unprobed"])
         self.assertEqual(rep["text"], "class Demo { int x; }")
+        self.assertNotIn(root_text, json.dumps(rep))
 
     async def test_diagnostics_freeze_used_for_code_action_context(self) -> None:
         log = self.tmpdir / "diagnostics-freeze.jsonl"

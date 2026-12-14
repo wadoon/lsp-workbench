@@ -41,6 +41,8 @@ _RESOLVE_SOURCE_METHOD = {
     "documentLink/resolve": "textDocument/documentLink",
 }
 
+_SOURCE_VERBATIM_KEYS = frozenset({"snippet", "old_text", "new_text"})
+
 
 @dataclass(frozen=True)
 class SweepConfig:
@@ -128,6 +130,28 @@ def _scrub_error(scrubber: WorkspaceScrubber, error: Any) -> Any:
     return scrubber.scrub(error)
 
 
+def _scrub_normalized_result(scrubber: WorkspaceScrubber, value: Any) -> Any:
+    """Scrub server-derived strings in normalized results, preserving snippets."""
+    if isinstance(value, str):
+        return scrubber.scrub_text(value)
+    if isinstance(value, dict):
+        result: dict[Any, Any] = {}
+        for key, item in value.items():
+            scrubbed_key = (
+                scrubber.scrub_text(key) if isinstance(key, str) else key
+            )
+            if key in _SOURCE_VERBATIM_KEYS:
+                result[scrubbed_key] = item
+            else:
+                result[scrubbed_key] = _scrub_normalized_result(scrubber, item)
+        return result
+    if isinstance(value, list):
+        return [_scrub_normalized_result(scrubber, item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_scrub_normalized_result(scrubber, item) for item in value)
+    return value
+
+
 def _outcome_to_dict(
     method: str,
     outcome: Outcome,
@@ -152,7 +176,8 @@ def _outcome_to_dict(
             )
             state.errors.append(message)
             return _error_outcome(message), None
-        return {"status": "ok", "result": normalized, "error": None}, outcome.result
+        scrubbed = _scrub_normalized_result(state.scrubber, normalized)
+        return {"status": "ok", "result": scrubbed, "error": None}, outcome.result
     if outcome.status == OutcomeStatus.ERROR:
         return (
             {
@@ -232,6 +257,7 @@ async def _sweep_file(
     snapshot = session.capabilities
     abs_path = _normalize_path(file_path)
     uri = abs_path.as_uri()
+    report_uri = scrubber.scrub_text(uri)
     relative_path = _relative_path(abs_path, root)
 
     source_texts: dict[Path, str] = {}
@@ -606,7 +632,7 @@ async def _sweep_file(
     errors_report = [scrubber.scrub_text(str(error)) for error in state.errors]
     report = {
         "path": relative_path,
-        "uri": uri,
+        "uri": report_uri,
         "language_id": language_id,
         "text": text,
         "atoms": atoms_report,
