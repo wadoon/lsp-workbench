@@ -27,3 +27,52 @@ class ScrubTest(unittest.TestCase):
 
     def test_filesystem_root_is_not_scrubbed(self):
         self.assertEqual(WorkspaceScrubber(Path("/")).scrub_text("/a/b"), "/a/b")
+
+    def test_trailing_separator_before_punctuation_quotes(self):
+        for root in ("/tmp/ws/", "file:///tmp/ws/"):
+            for before, after in [
+                ('"', '"'),
+                ("'", "'"),
+                ("(", ")"),
+                ("", ","),
+                ("", ":"),
+                ("", ";"),
+                ("", "]"),
+            ]:
+                with self.subTest(root=root, before=before, after=after):
+                    self.assertEqual(
+                        self.scrub.scrub_text(f"{before}{root}{after}"),
+                        f"{before}.{after}",
+                    )
+
+    def test_trailing_separator_file_uri_at_end(self):
+        self.assertEqual(self.scrub.scrub_text("file:///tmp/ws/"), ".")
+
+    def test_multiple_occurrences(self):
+        self.assertEqual(
+            self.scrub.scrub_text("/tmp/ws/a and /tmp/ws/b"),
+            "a and b",
+        )
+        self.assertEqual(
+            self.scrub.scrub_text("/tmp/ws/ and /tmp/ws"),
+            ". and .",
+        )
+        self.assertEqual(
+            self.scrub.scrub_text("(/tmp/ws/a) (file:///tmp/ws/b)"),
+            "(a) (b)",
+        )
+
+    def test_root_with_spaces_absolute_and_uri(self):
+        scrub = WorkspaceScrubber(Path("/tmp/my ws"))
+        self.assertEqual(scrub.scrub_text("/tmp/my ws/src/A.java"), "src/A.java")
+        self.assertEqual(scrub.scrub_text('"/tmp/my ws/"'), '"."')
+        self.assertEqual(
+            scrub.scrub_text("file:///tmp/my%20ws/src/A.java"),
+            "src/A.java",
+        )
+        self.assertEqual(scrub.scrub_text('"file:///tmp/my%20ws/"'), '"."')
+        self.assertEqual(scrub.scrub_text("file:///tmp/my%20ws"), ".")
+
+    def test_relative_root_is_not_scrubbed(self):
+        scrub = WorkspaceScrubber(Path("rel/ws"))
+        self.assertEqual(scrub.scrub_text("rel/ws/a"), "rel/ws/a")

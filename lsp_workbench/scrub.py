@@ -11,13 +11,16 @@ from typing import Any
 _PATH_CHARS = r"A-Za-z0-9_.\-/"
 
 
+def _starts_relative_path(char: str) -> bool:
+    return char.isalnum() or char in "._-/"
+
+
 class WorkspaceScrubber:
     """Replace occurrences of a workspace root path (and its file:// URI) with relative paths."""
 
     def __init__(self, root: Path) -> None:
-        self._root = root
         self._pattern: re.Pattern[str] | None = None
-        self._variants: dict[str, tuple[str, bool]] = {}
+        self._separator_groups: set[str] = set()
         if not root.is_absolute():
             return
         if root.resolve() == Path(root.anchor):
@@ -34,22 +37,22 @@ class WorkspaceScrubber:
         if uri and uri not in forms:
             forms.append(uri)
 
-        entries: list[tuple[str, str, bool]] = []
+        entries: list[tuple[str, bool]] = []
         for form in forms:
             separator = "/" if form.startswith("file:") else os.sep
-            entries.append((form + separator, form, True))
-            entries.append((form, form, False))
+            entries.append((form + separator, True))
+            entries.append((form, False))
         entries.sort(key=lambda entry: len(entry[0]), reverse=True)
 
         alternatives: list[str] = []
-        for index, (pattern_text, base, has_sep) in enumerate(entries):
+        for index, (pattern_text, has_sep) in enumerate(entries):
             group = f"v{index}"
             escaped = re.escape(pattern_text)
             if has_sep:
                 alternatives.append(f"(?P<{group}>{escaped})")
+                self._separator_groups.add(group)
             else:
                 alternatives.append(f"(?P<{group}>{escaped}(?![{_PATH_CHARS}]))")
-            self._variants[group] = (base, has_sep)
         self._pattern = re.compile(
             f"(?<![{_PATH_CHARS}])(?:" + "|".join(alternatives) + ")"
         )
@@ -59,16 +62,14 @@ class WorkspaceScrubber:
             return text
 
         def replace(match: re.Match[str]) -> str:
-            for group, value in match.groupdict().items():
-                if value is not None:
-                    _base, has_sep = self._variants[group]
-                    if has_sep:
-                        at_end = match.end() == len(text)
-                        if at_end or text[match.end()].isspace():
-                            return "."
-                        return ""
+            group = match.lastgroup
+            if group in self._separator_groups:
+                if match.end() == len(text) or not _starts_relative_path(
+                    text[match.end()]
+                ):
                     return "."
-            return match.group(0)
+                return ""
+            return "."
 
         return self._pattern.sub(replace, text)
 
