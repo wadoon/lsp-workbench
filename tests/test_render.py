@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import copy
 import re
+import shutil
+import subprocess
 import unittest
+from pathlib import Path
 from typing import Any
 
 from lsp_workbench.render import render_report
@@ -785,6 +788,259 @@ class RenderTest(unittest.TestCase):
         html = render_report(sample_report(), bundle_title="<Unsafe & Title>")
         self.assertIn("&lt;Unsafe &amp; Title&gt;", html)
         self.assertNotIn("<title><Unsafe", html)
+
+    def _source_markup(self, html: str) -> str:
+        start = html.index('<div class="source-lines"')
+        end = html.index("</section>", start)
+        return html[start:end]
+
+    def test_selected_token_marked_and_highlights_baked(self) -> None:
+        report = sample_report()
+        definition = report["probes"][1]["results"]["textDocument/definition"]
+        definition["result"]["locations"][0].update(
+            {
+                "workspace_path": "Demo.java",
+                "path": "Demo.java",
+                "uri": "Demo.java",
+            }
+        )
+        report["probes"][1]["results"]["textDocument/documentHighlight"] = _outcome(
+            {
+                "kind": "highlights",
+                "highlights": [
+                    {
+                        "start_line": 1,
+                        "start_character": 6,
+                        "end_line": 1,
+                        "end_character": 10,
+                        "kind": 1,
+                    }
+                ],
+            }
+        )
+        state = {
+            "mode": "selection",
+            "line": 1,
+            "character": 6,
+            "method": "textDocument/hover",
+            "action": None,
+        }
+        html = render_report(report, state=state)
+        source = self._source_markup(html)
+        self.assertRegex(
+            source,
+            r'<span class="tok st-variable is-selected" data-pos="1:6"',
+        )
+        self.assertIn("hl-definition", source)
+        self.assertIn("hl-highlight", source)
+        self.assertIn("hl-active", source)
+        self.assertIn('<span class="hl hl-active hl-definition', source)
+        default_source = self._source_markup(render_report(report))
+        self.assertNotIn("is-selected", default_source)
+        self.assertNotIn("hl-active", default_source)
+
+        inside = render_report(
+            report,
+            state={
+                "mode": "selection",
+                "line": 1,
+                "character": 8,
+                "method": None,
+                "action": None,
+            },
+        )
+        self.assertRegex(
+            self._source_markup(inside),
+            r'<span class="tok st-variable is-selected" data-pos="1:6"',
+        )
+
+    def test_resolve_results_rendered_in_html(self) -> None:
+        report = sample_report()
+        report["resolve_results"] = [
+            {
+                "method": "codeLens/resolve",
+                "index": 0,
+                "outcome": _outcome(
+                    {
+                        "kind": "code_lens",
+                        "lens": {
+                            "range": _flat(0, 0, 0, 5),
+                            "title": "Resolved Lens",
+                            "command": {
+                                "title": "Resolved Command",
+                                "command": "fake.resolve",
+                                "arguments": ["arg1"],
+                            },
+                            "data": None,
+                        },
+                    }
+                ),
+            },
+            {
+                "method": "inlayHint/resolve",
+                "index": 0,
+                "outcome": _outcome(
+                    {
+                        "kind": "inlay_hint",
+                        "hint": {
+                            "line": 1,
+                            "character": 10,
+                            "label": ": int",
+                            "kind": 1,
+                            "tooltip": "resolved hint tooltip",
+                            "padding_left": None,
+                            "padding_right": None,
+                            "text_edits": [],
+                            "data": None,
+                        },
+                    }
+                ),
+            },
+            {
+                "method": "inlayHint/resolve",
+                "index": 1,
+                "outcome": {
+                    "status": "error",
+                    "result": None,
+                    "error": {"code": -32603, "message": "resolve exploded"},
+                },
+            },
+            {
+                "method": "documentLink/resolve",
+                "index": 0,
+                "outcome": _outcome(
+                    {
+                        "kind": "document_link",
+                        "link": {
+                            "range": _flat(0, 6, 0, 7),
+                            "target": "A.java",
+                            "path": "A.java",
+                            "workspace_path": "A.java",
+                            "in_workspace": True,
+                            "tooltip": "link target tip",
+                            "data": None,
+                        },
+                    }
+                ),
+            },
+            {
+                "method": "documentLink/resolve",
+                "index": 1,
+                "outcome": {"status": "timeout", "result": None, "error": None},
+            },
+            {
+                "method": "codeLens/resolve",
+                "index": 1,
+                "outcome": {
+                    "status": "not_advertised",
+                    "result": None,
+                    "error": None,
+                },
+            },
+        ]
+        html = render_report(
+            report,
+            rendered_reports={"A.java": "A.java.html"},
+            output_relative="Demo.java.html",
+        )
+        self.assertIn('data-section="resolved"', html)
+        self.assertIn("Resolved Items", html)
+        self.assertIn("Resolved Lens", html)
+        self.assertIn("Resolved Command", html)
+        self.assertIn("fake.resolve", html)
+        self.assertIn(": int", html)
+        self.assertIn("resolved hint tooltip", html)
+        self.assertIn("resolve exploded", html)
+        self.assertIn("timeout", html)
+        self.assertIn("not_advertised", html)
+        self.assertIn("link target tip", html)
+        self.assertIn("A.java", html)
+        self.assertIn("codeLens/resolve", html)
+        self.assertIn("inlayHint/resolve", html)
+        self.assertIn("documentLink/resolve", html)
+        self.assertIn('data-method="inlayHint/resolve"', html)
+        self.assertIn('data-index="1"', html)
+        self.assertEqual(html, render_report(
+            report,
+            rendered_reports={"A.java": "A.java.html"},
+            output_relative="Demo.java.html",
+        ))
+
+    def test_selected_action_diagnostics_and_probe_link(self) -> None:
+        report = sample_report()
+        action = report["probes"][2]["results"]["textDocument/codeAction"]["result"][
+            "actions"
+        ][0]
+        action["diagnostics"] = [
+            {
+                "range": _range(1, 6, 1, 10),
+                "severity": 1,
+                "code": "bad-name",
+                "source": "java",
+                "codeDescription": None,
+                "message": "action diagnostic message",
+                "tags": None,
+                "relatedInformation": None,
+                "data": None,
+            }
+        ]
+        html = render_report(
+            report,
+            state={
+                "mode": "selection",
+                "line": 1,
+                "character": 6,
+                "method": None,
+                "action": 0,
+            },
+        )
+        details = _details_markup(html)
+        self.assertIn("Selected code action", details)
+        self.assertIn("action diagnostic message", details)
+        self.assertIn("bad-name", details)
+        self.assertIn("2:7-2:11", details)
+        self.assertIn("action-diagnostics", details)
+        self.assertIn("Back to probe at 1:6", details)
+        self.assertRegex(details, r'<a class="probe-link"[^>]*data-pos="1:6"')
+        self.assertIn("href=\"#pos=1:6&amp;method=textDocument/codeAction&amp;action=0\"", details)
+
+    def test_diagnostic_gutter_marker_static(self) -> None:
+        html = render_report(sample_report())
+        source = self._source_markup(html)
+        self.assertRegex(
+            source,
+            r'<span class="gutter-marker diag-error" data-severity="error"',
+        )
+        style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+        self.assertIn(".gutter-marker", style)
+        self.assertIn(".gutter-marker.diag-error", style)
+        self.assertIn(".tok.is-selected", style)
+        self.assertIn(".hl-active.hl-definition", style)
+
+    def test_app_js_selection_toggling_and_safe_markdown(self) -> None:
+        html = render_report(sample_report())
+        js = html.split("<script>", 1)[1].split("</script>", 1)[0]
+        self.assertIn("is-selected", js)
+        self.assertIn("classList.add", js)
+        self.assertIn("classList.remove", js)
+        self.assertIn("applySourceState", js)
+        self.assertIn("function renderMarkdown", js)
+        self.assertIn("renderMarkdown(result.markdown)", js)
+        self.assertIn("addDiagnostics(section, found.action.diagnostics)", js)
+        self.assertIn("Back to probe at", js)
+        self.assertIn("createElement", js)
+        self.assertIn("textContent", js)
+        for unsafe in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
+            self.assertNotIn(unsafe, js)
+        asset = Path(__file__).resolve().parents[1] / "lsp_workbench" / "assets" / "app.js"
+        node = shutil.which("node")
+        if node:
+            proc = subprocess.run(
+                [node, "--check", str(asset)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

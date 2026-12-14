@@ -8,6 +8,7 @@ import os
 import re
 from functools import lru_cache
 from typing import Any, Mapping
+from urllib.parse import quote
 
 from lsp_workbench.markdown import escape_html, render_markdown
 from lsp_workbench.text import LineIndex, split_lines_content
@@ -197,23 +198,72 @@ def _token_classes(token: dict[str, Any]) -> str:
     return " ".join(classes)
 
 
+def _probe_position(probe: dict[str, Any]) -> tuple[int, int] | None:
+    position = probe.get("position")
+    if isinstance(position, list) and len(position) >= 2:
+        return _int_value(position[0]), _int_value(position[1])
+    range_value = probe.get("range")
+    if isinstance(range_value, list) and len(range_value) >= 2:
+        return _int_value(range_value[0]), _int_value(range_value[1])
+    return None
+
+
 def _build_source_html(
     report: dict[str, Any],
     lines: list[str],
     index: LineIndex,
+    state: Mapping[str, Any] | None = None,
 ) -> str:
     line_count = len(lines)
     bounds: list[set[int]] = [{0, len(line)} for line in lines]
     token_overlays: list[list[dict[str, Any]]] = [[] for _ in range(line_count)]
     atom_overlays: list[list[dict[str, Any]]] = [[] for _ in range(line_count)]
     diag_overlays: list[list[dict[str, Any]]] = [[] for _ in range(line_count)]
+    highlight_overlays: list[list[dict[str, Any]]] = [[] for _ in range(line_count)]
+    line_diags: list[tuple[int, str, str] | None] = [None] * line_count
     insertions: list[list[dict[str, Any]]] = [[] for _ in range(line_count)]
+    normalized_state = _normalize_state(state)
+    selected_line: int | None = None
+    selected_char = 0
+    if normalized_state.get("mode") == "selection":
+        selected_line = _int_value(normalized_state.get("line"), 0)
+        selected_char = _int_value(normalized_state.get("character"), 0)
 
     def add_insertion(line_no: int, pos: int, order: int, html: str) -> None:
         if 0 <= line_no < line_count:
             pos = max(0, min(pos, len(lines[line_no])))
             bounds[line_no].add(pos)
             insertions[line_no].append({"pos": pos, "order": order, "html": html})
+
+    def add_highlight_range(
+        sl: int, sc: int, el: int, ec: int, kind: str
+    ) -> None:
+        if sl < 0 or sl >= line_count:
+            return
+        last_line = min(max(el, sl), line_count - 1)
+        start_label = f"{sl}:{sc}"
+        end_label = f"{el}:{ec}"
+        for line_no in range(sl, last_line + 1):
+            line = lines[line_no]
+            start_col = sc if line_no == sl else 0
+            if line_no == el:
+                end_col = ec
+            else:
+                end_col = _index_to_utf16_col(line, len(line))
+            a = _utf16_col_to_index(line, start_col)
+            b = _utf16_col_to_index(line, end_col)
+            if b <= a:
+                continue
+            bounds[line_no].update((a, b))
+            highlight_overlays[line_no].append(
+                {
+                    "a": a,
+                    "b": b,
+                    "kind": kind,
+                    "start": start_label,
+                    "end": end_label,
+                }
+            )
 
     tokens = _list(report.get("semantic_tokens"))
     for token in tokens:
@@ -270,7 +320,12 @@ def _build_source_html(
             continue
         last_line = min(el, line_count - 1)
         severity = _severity_name(diag.get("severity"))
+        severity_rank = _severity_order(diag.get("severity"))
+        message_text = _str_or_empty(diag.get("message"))
         for line_no in range(sl, last_line + 1):
+            existing = line_diags[line_no]
+            if existing is None or severity_rank < existing[0]:
+                line_diags[line_no] = (severity_rank, severity, message_text)
             line = lines[line_no]
             if line_no == sl:
                 start_col = sc
@@ -305,6 +360,72 @@ def _build_source_html(
             diag_overlays[line_no].append(
                 {"a": a, "b": b, "diag": diag, "severity": severity}
             )
+
+    if selected_line is not None:
+        current_path = report.get("path")
+        current_uri = report.get("uri")
+
+        def targets_current_file(location: dict[str, Any]) -> bool:
+            for key in ("workspace_path", "path"):
+                value = location.get(key)
+                if (
+                    isinstance(value, str)
+                    and value
+                    and isinstance(current_path, str)
+                    and value == current_path
+                ):
+                    return True
+            uri_value = location.get("uri")
+            if (
+                isinstance(uri_value, str)
+                and uri_value
+                and isinstance(current_uri, str)
+                and uri_value == current_uri
+            ):
+                return True
+            return False
+
+        definition_methods = {
+            "textDocument/definition",
+            "textDocument/declaration",
+            "textDocument/typeDefinition",
+            "textDocument/implementation",
+        }
+        for probe in _selection_probes(report, selected_line, selected_char):
+            results = _dict(probe.get("results"))
+            for method in _sorted_string_keys(results):
+                outcome = results.get(method)
+                if not isinstance(outcome, dict) or outcome.get("status") != "ok":
+                    continue
+                result = _dict(outcome.get("result"))
+                kind = result.get("kind")
+                if method == "textDocument/documentHighlight" or kind == "highlights":
+                    for item in _list(result.get("highlights")):
+                        if not isinstance(item, dict):
+                            continue
+                        sl = _int_value(item.get("start_line"), 0)
+                        sc = _int_value(item.get("start_character"), 0)
+                        el = _int_value(item.get("end_line"), sl)
+                        ec = _int_value(item.get("end_character"), sc)
+                        add_highlight_range(sl, sc, el, ec, "highlight")
+                elif (
+                    method in definition_methods
+                    or method == "textDocument/references"
+                    or kind == "locations"
+                ):
+                    highlight_kind = (
+                        "definition" if method in definition_methods else "reference"
+                    )
+                    for location in _list(result.get("locations")):
+                        if not isinstance(location, dict):
+                            continue
+                        if not targets_current_file(location):
+                            continue
+                        sl = _int_value(location.get("line"), 0)
+                        sc = _int_value(location.get("character"), 0)
+                        el = _int_value(location.get("end_line"), sl)
+                        ec = _int_value(location.get("end_character"), sc)
+                        add_highlight_range(sl, sc, el, ec, highlight_kind)
 
     document_results = _dict(report.get("document_results"))
 
@@ -442,6 +563,23 @@ def _build_source_html(
         )
         insertion_cursor = 0
         parts: list[str] = []
+        line_diag = line_diags[line_no]
+        if line_diag is not None:
+            _rank, severity, message = line_diag
+            parts.append(
+                '<span class="gutter-marker diag-'
+                + severity
+                + '" data-severity="'
+                + severity
+                + '" title="'
+                + escape_html(message)
+                + '"></span>'
+            )
+        selection_index = (
+            _utf16_col_to_index(line, selected_char)
+            if selected_line == line_no
+            else None
+        )
 
         def emit_insertions(pos: int) -> None:
             nonlocal insertion_cursor
@@ -468,14 +606,27 @@ def _build_source_html(
                 else picking_overlay(atom_overlays[line_no], a, b)
             )
             utf16_start = _index_to_utf16_col(line, a)
+            utf16_end = _index_to_utf16_col(line, b)
             offset = index.line_offset(line_no) + a
+            selected_match = (
+                selection_index is not None
+                and (
+                    a <= selection_index < b
+                    or (selection_index == len(line) and b == len(line))
+                )
+            )
             if token_overlay is not None:
                 token = token_overlay["token"]
+                token_classes = _token_classes(token)
+                if selected_match:
+                    token_classes += " is-selected"
                 chunk = (
                     '<span class="'
-                    + _token_classes(token)
+                    + token_classes
                     + '" data-pos="'
                     + f"{line_no}:{utf16_start}"
+                    + '" data-end-pos="'
+                    + f"{line_no}:{utf16_end}"
                     + '" data-offset="'
                     + str(offset)
                     + '">'
@@ -484,9 +635,16 @@ def _build_source_html(
                 )
             elif atom_overlay is not None:
                 atom = atom_overlay["atom"]
+                atom_classes = "tok atom"
+                if selected_match:
+                    atom_classes += " is-selected"
                 chunk = (
-                    '<span class="tok atom" data-pos="'
+                    '<span class="'
+                    + atom_classes
+                    + '" data-pos="'
                     + f"{line_no}:{utf16_start}"
+                    + '" data-end-pos="'
+                    + f"{line_no}:{utf16_end}"
                     + '" data-offset="'
                     + str(offset)
                     + '" data-atom-index="'
@@ -523,6 +681,29 @@ def _build_source_html(
                     + str(utf16_start)
                     + '" title="'
                     + escape_html(message)
+                    + '">'
+                    + chunk
+                    + "</span>"
+                )
+            active_highlights = [
+                overlay
+                for overlay in highlight_overlays[line_no]
+                if overlay["a"] <= a and b <= overlay["b"]
+            ]
+            if active_highlights:
+                kinds = sorted(
+                    {str(overlay["kind"]) for overlay in active_highlights}
+                )
+                first = active_highlights[0]
+                chunk = (
+                    '<span class="'
+                    + " ".join(["hl", "hl-active"] + ["hl-" + kind for kind in kinds])
+                    + '" data-hl-start="'
+                    + escape_html(_str_or_empty(first.get("start")))
+                    + '" data-hl-end="'
+                    + escape_html(_str_or_empty(first.get("end")))
+                    + '" data-hl-kind="'
+                    + escape_html(",".join(kinds))
                     + '">'
                     + chunk
                     + "</span>"
@@ -1278,14 +1459,175 @@ def _render_semantic_tokens(result: dict[str, Any]) -> str:
     return "".join(parts)
 
 
-def _render_resolve_item(kind: str, result: dict[str, Any]) -> str:
+def _render_resolve_item(
+    kind: str,
+    result: dict[str, Any],
+    rendered_reports: Mapping[str, str] | None = None,
+    output_relative: str | None = None,
+) -> str:
     key = {"code_lens": "lens", "inlay_hint": "hint", "document_link": "link"}.get(
         kind, kind
     )
     item = result.get(key)
     if not isinstance(item, dict):
         return '<p class="muted">(empty resolve result)</p>'
-    return _render_json_block(item)
+    parts = ['<div class="resolved-item" data-kind="' + escape_html(kind) + '">']
+    if kind == "code_lens":
+        range_obj = _dict(item.get("range"))
+        line = _int_value(range_obj.get("start_line"), 0)
+        character = _int_value(range_obj.get("start_character"), 0)
+        title = item.get("title")
+        if not isinstance(title, str) or not title:
+            title = _dict(item.get("command")).get("title") or "(lens)"
+        parts.append(
+            '<div class="resolved-summary">code lens: <strong>'
+            + escape_html(title)
+            + '</strong> <span class="muted">'
+            + escape_html(f"{line + 1}:{character + 1}")
+            + "</span></div>"
+        )
+        command_html = _render_command(item.get("command"))
+        if command_html:
+            parts.append(command_html)
+    elif kind == "inlay_hint":
+        line = _int_value(item.get("line"), 0)
+        character = _int_value(item.get("character"), 0)
+        parts.append(
+            '<div class="resolved-summary">inlay hint: <span class="inlay-hint">'
+            + escape_html(_str_or_empty(item.get("label")))
+            + '</span> <span class="muted">'
+            + escape_html(f"{line + 1}:{character + 1}")
+            + "</span></div>"
+        )
+        tooltip = item.get("tooltip")
+        if isinstance(tooltip, str) and tooltip:
+            parts.append('<div class="muted">' + escape_html(tooltip) + "</div>")
+        edit_html = _render_edit_previews(
+            item.get("text_edits"), rendered_reports, output_relative
+        )
+        if edit_html:
+            parts.append(edit_html)
+    elif kind == "document_link":
+        range_obj = _dict(item.get("range"))
+        line = _int_value(range_obj.get("start_line"), 0)
+        character = _int_value(range_obj.get("start_character"), 0)
+        workspace_path = item.get("workspace_path")
+        raw_path = item.get("path")
+        target = item.get("target")
+        display_path = (
+            workspace_path
+            if isinstance(workspace_path, str) and workspace_path
+            else raw_path
+            if isinstance(raw_path, str) and raw_path
+            else target
+            if isinstance(target, str) and target
+            else "(link)"
+        )
+        target_source = (
+            workspace_path
+            if isinstance(workspace_path, str) and workspace_path
+            else raw_path
+            if isinstance(raw_path, str) and raw_path
+            else None
+        )
+        href = _report_href(target_source, line, rendered_reports, output_relative)
+        parts.append(
+            '<div class="resolved-summary">document link: <span class="muted">'
+            + escape_html(f"{line + 1}:{character + 1}")
+            + "</span> "
+        )
+        if href is not None:
+            parts.append(
+                '<a class="loc-link" href="'
+                + escape_html(href)
+                + '">'
+                + escape_html(display_path)
+                + "</a>"
+            )
+        else:
+            parts.append(
+                '<span class="loc-path">' + escape_html(display_path) + "</span>"
+            )
+        parts.append("</div>")
+        if isinstance(target, str) and target and target != display_path:
+            parts.append(
+                '<div class="muted">target: <span class="loc-path">'
+                + escape_html(target)
+                + "</span></div>"
+            )
+        tooltip = item.get("tooltip")
+        if isinstance(tooltip, str) and tooltip:
+            parts.append('<div class="muted">' + escape_html(tooltip) + "</div>")
+    else:
+        parts.append(_render_json_block(item))
+    parts.append("</div>")
+    return "".join(parts)
+
+
+def _render_resolved_section(
+    report: dict[str, Any],
+    rendered_reports: Mapping[str, str] | None,
+    output_relative: str | None,
+) -> str:
+    entries = [
+        entry for entry in _list(report.get("resolve_results")) if isinstance(entry, dict)
+    ]
+    parts = [
+        '<section class="panel" data-section="resolved">',
+        "<h2>Resolved Items</h2>",
+    ]
+    if not entries:
+        parts.append('<p class="muted">No resolve results.</p>')
+    for entry in entries:
+        method = _str_or_empty(entry.get("method"))
+        index = _int_value(entry.get("index"), 0)
+        outcome = _dict(entry.get("outcome"))
+        status = _str_or_empty(outcome.get("status")) or "unknown"
+        safe_status = _safe_class_token(status)
+        parts.append(
+            '<div class="resolve-entry" data-method="'
+            + escape_html(method)
+            + '" data-index="'
+            + str(index)
+            + '" data-status="'
+            + escape_html(status)
+            + '"><h3><span class="resolve-method">'
+            + escape_html(method)
+            + "</span> "
+            + '<span class="muted">#'
+            + str(index)
+            + '</span> <span class="status status-'
+            + safe_status
+            + '">'
+            + escape_html(status)
+            + "</span></h3>"
+        )
+        if status == "ok":
+            result = outcome.get("result")
+            if isinstance(result, dict):
+                kind = _str_or_empty(result.get("kind"))
+                if kind not in {"code_lens", "inlay_hint", "document_link"}:
+                    kind = {
+                        "codeLens/resolve": "code_lens",
+                        "inlayHint/resolve": "inlay_hint",
+                        "documentLink/resolve": "document_link",
+                    }.get(method, kind)
+                parts.append(
+                    _render_resolve_item(
+                        kind, result, rendered_reports, output_relative
+                    )
+                )
+            else:
+                parts.append(_render_json_block(result))
+        elif outcome.get("error") is not None:
+            parts.append(_render_error(outcome.get("error")))
+        else:
+            parts.append(
+                '<p class="muted">status: ' + escape_html(status) + "</p>"
+            )
+        parts.append("</div>")
+    parts.append("</section>")
+    return "".join(parts)
 
 
 def _render_result(
@@ -1400,7 +1742,9 @@ def _render_result(
     if kind == "selection_ranges":
         return _render_selection_ranges(result)
     if kind in {"code_lens", "inlay_hint", "document_link"}:
-        return _render_resolve_item(kind, result)
+        return _render_resolve_item(
+            kind, result, rendered_reports, output_relative
+        )
     return _render_json_block(result)
 
 
@@ -1625,6 +1969,34 @@ def _render_selected_action(
             + escape_html(_str_or_empty(disabled.get("reason")))
             + "</p>"
         )
+    probe_position = _probe_position(probe)
+    if probe_position is not None:
+        probe_line, probe_character = probe_position
+        href_parts = [f"pos={probe_line}:{probe_character}"]
+        if method:
+            href_parts.append("method=" + quote(method, safe="/._-"))
+        href_parts.append("action=" + str(index))
+        href = "#" + "&".join(href_parts)
+        parts.append(
+            '<p class="probe-link-row"><a class="probe-link" href="'
+            + escape_html(href)
+            + '" data-pos="'
+            + f"{probe_line}:{probe_character}"
+            + '" data-method="'
+            + escape_html(method)
+            + '">Back to probe at '
+            + escape_html(f"{probe_line}:{probe_character}")
+            + "</a></p>"
+        )
+    parts.append(
+        '<div class="action-diagnostics"><div class="section-label">Diagnostics</div>'
+    )
+    diagnostics = _list(action.get("diagnostics"))
+    if diagnostics:
+        parts.append(_render_diagnostics_list(diagnostics))
+    else:
+        parts.append('<p class="muted">No diagnostics.</p>')
+    parts.append("</div>")
     edit_html = _render_edit_previews(
         action.get("edit_preview"), rendered_reports, output_relative
     )
@@ -2237,7 +2609,7 @@ def render_report(
     text = _str_or_empty(report.get("text"))
     lines = split_lines_content(text)
     index = LineIndex.from_text(text)
-    source_html = _build_source_html(report, lines, index)
+    source_html = _build_source_html(report, lines, index, normalized_state)
     style_css = _asset_text("style.css")
     app_js = _asset_text("app.js")
 
@@ -2272,6 +2644,9 @@ def render_report(
     )
     left_parts.append(
         _render_links_section(report, rendered_reports, output_relative)
+    )
+    left_parts.append(
+        _render_resolved_section(report, rendered_reports, output_relative)
     )
     left_parts.append(
         _render_document_panel(
